@@ -37,7 +37,7 @@ use busbar_contract::abi::sdk::hook::{
     statement_with_tail, tail, ConfigureCheckpoint, Decoded, Hook, HookOpen, Verdict,
 };
 
-use crate::{rank_with_expected_units, ALIAS, NAME, WORDS};
+use crate::{rank_index, ALIAS, NAME, STRATEGY_CHEAPEST, WORDS};
 
 /// How many ops one instance holds in flight; the host clamps. Ranking is CPU-only.
 pub const MAX_INFLIGHT: u32 = 64;
@@ -108,16 +108,36 @@ struct Configuration {
     expected_units: Arc<BTreeMap<String, f64>>,
 }
 
-/// One opened ranking: its strategy index and the last applied version with its immutable
-/// expected-units profile. Cheapest snapshots strategy and profile under the configure mutex,
-/// then releases it before sorting; other strategies read only the atomic index. No logging or
-/// foreign call runs under this mutex.
+/// Set beside the strategy index in [`Ranking`]'s atomic when the live expected-units profile is
+/// known to be EMPTY (plane defaults). Only `open` and an applied configure set it, from the
+/// profile they install, in the same store as the index, so one load reads a consistent
+/// strategy/profile pair; a clear bit only means "read the profile under the mutex".
+const UNITS_EMPTY: usize = 1 << (usize::BITS - 1);
+
+/// The atomic state for strategy `index` with `units` live.
+fn state(index: usize, units: &BTreeMap<String, f64>) -> usize {
+    if units.is_empty() {
+        index | UNITS_EMPTY
+    } else {
+        index
+    }
+}
+
+/// One opened ranking: its strategy index (with [`UNITS_EMPTY`]) and the last applied version
+/// with its immutable expected-units profile. Cheapest over plane defaults and every other
+/// strategy read only the atomic; cheapest with an override profile snapshots strategy and
+/// profile under the configure mutex, then releases it before sorting. No logging or foreign call
+/// runs under this mutex.
 #[derive(Debug)]
 pub struct Ranking(AtomicUsize, Mutex<Configuration>);
 
 impl Ranking {
+    fn index(&self) -> usize {
+        self.0.load(Ordering::Acquire) & !UNITS_EMPTY
+    }
+
     fn word(&self) -> &'static str {
-        WORDS[self.0.load(Ordering::Acquire)]
+        WORDS[self.index()]
     }
 
     fn apply_configuration(
@@ -137,7 +157,7 @@ impl Ranking {
                     &applied.expected_units,
                 );
             }
-            let index = selected_policy.unwrap_or_else(|| self.0.load(Ordering::Acquire));
+            let index = selected_policy.unwrap_or_else(|| self.index());
             let units = selected_units
                 .map(Arc::new)
                 .unwrap_or_else(|| Arc::clone(&applied.expected_units));
@@ -146,7 +166,7 @@ impl Ranking {
                 .checked_add(1)
                 .ok_or_else(|| "ranking configuration revision exhausted".to_string())?;
             let snapshot = checkpoint(revision, version, WORDS[index], &units)?;
-            self.0.store(index, Ordering::Release);
+            self.0.store(state(index, &units), Ordering::Release);
             applied.expected_units = units;
             applied.version = version;
             applied.revision = revision;
@@ -181,18 +201,17 @@ impl Hook for Ranking {
         view: &Decoded<'_>,
         _: &Op<'_, busbar_contract::plugin::markers::HookKind>,
     ) -> Poll<Verdict> {
-        let word = self.word();
-        if word != crate::POLICY_NAME_CHEAPEST {
-            return Poll::Ready(crate::rank(word, &view.candidates).unwrap_or(Verdict::Abstain));
+        let live = self.0.load(Ordering::Acquire);
+        let index = live & !UNITS_EMPTY;
+        if index != STRATEGY_CHEAPEST || live & UNITS_EMPTY != 0 {
+            // Plane defaults (or a strategy that reads no profile): no lock, no refcount.
+            return Poll::Ready(rank_index(index, &view.candidates, &BTreeMap::new()));
         }
-        let (word, expected_units) = {
+        let (index, expected_units) = {
             let applied = self.1.lock().unwrap_or_else(|e| e.into_inner());
-            (self.word(), Arc::clone(&applied.expected_units))
+            (self.index(), Arc::clone(&applied.expected_units))
         };
-        Poll::Ready(
-            rank_with_expected_units(word, &view.candidates, &expected_units)
-                .unwrap_or(Verdict::Abstain),
-        )
+        Poll::Ready(rank_index(index, &view.candidates, &expected_units))
     }
 
     fn configure(
@@ -306,7 +325,7 @@ impl HookOpen for Open {
         // Refuse it here, in configure's words.
         checkpoint(1, 0, WORDS[index], &units).map_err(|why| format!("{ALIAS}: {why}"))?;
         Ok(Box::new(Ranking(
-            AtomicUsize::new(index),
+            AtomicUsize::new(state(index, &units)),
             Mutex::new(Configuration {
                 version: 0,
                 revision: 0,
