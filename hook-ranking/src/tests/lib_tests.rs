@@ -515,3 +515,146 @@ fn rank_by_evaluates_each_candidate_key_exactly_once() {
     assert_eq!(verdict, Verdict::Abstain);
     assert_eq!(calls.get(), none.len());
 }
+
+/// The ORIGINAL three-tier comparator (`partial_cmp` keys, then `NaN`, then absent, each tier's
+/// ties by idx), kept as the oracle the folded `(u64, idx)` sort key must reproduce exactly.
+fn oracle_order<K: PartialOrd + Copy>(
+    items: &[(usize, Option<K>)],
+    descending: bool,
+) -> Vec<usize> {
+    fn key_order<K: PartialOrd>(
+        (ia, ka): &(usize, Option<K>),
+        (ib, kb): &(usize, Option<K>),
+        reverse: bool,
+    ) -> std::cmp::Ordering {
+        let tier = |k: &Option<K>| match k {
+            Some(k) if k.partial_cmp(k).is_some() => 0_u8,
+            Some(_) => 1,
+            None => 2,
+        };
+        tier(ka).cmp(&tier(kb)).then_with(|| match (ka, kb) {
+            (Some(a), Some(b)) if tier(ka) == 0 => {
+                let (x, y) = if reverse { (b, a) } else { (a, b) };
+                x.partial_cmp(y)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(ia.cmp(ib))
+            }
+            _ => ia.cmp(ib),
+        })
+    }
+    let mut keyed = items.to_vec();
+    keyed.sort_by(|a, b| key_order(a, b, descending));
+    keyed.into_iter().map(|(i, _)| i).collect()
+}
+
+/// Every float class the folded key must order like `partial_cmp`: both zeros, subnormals of
+/// both signs, the extremes, both infinities, and `NaN`s of both signs and several payloads.
+const EDGE_FLOATS: [f64; 18] = [
+    0.0,
+    -0.0,
+    f64::MIN_POSITIVE,
+    -f64::MIN_POSITIVE,
+    5e-324,
+    -5e-324,
+    f64::MAX,
+    f64::MIN,
+    f64::INFINITY,
+    f64::NEG_INFINITY,
+    f64::NAN,
+    -f64::NAN,
+    1.0,
+    -1.0,
+    0.5,
+    -2.5,
+    1e300,
+    -1e-300,
+];
+
+#[test]
+fn the_folded_sort_key_reproduces_the_original_comparator() {
+    let nan_payload = f64::from_bits(0x7ff8_0000_0000_beef);
+    let neg_nan_payload = f64::from_bits(0xfff0_0000_0000_0001);
+    let mut x = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    // Sizes straddle the inline stack buffer (16) and the sort's small-slice cutoffs.
+    for n in (0..=40).chain([63, 64, 65, 100]) {
+        for round in 0..24 {
+            let items: Vec<(usize, Option<f64>)> = (0..n)
+                .map(|i| {
+                    let r = next();
+                    // Duplicate idxs in some rounds: the host may send them; the order must agree.
+                    let idx = if round % 4 == 0 {
+                        (r as usize) % (n / 2 + 1)
+                    } else {
+                        (i * 7 + round) % (n + 3)
+                    };
+                    let key = match r % 23 {
+                        0..=2 => None,
+                        3 => Some(nan_payload),
+                        4 => Some(neg_nan_payload),
+                        k if k < 23 && round % 3 == 0 => {
+                            Some(EDGE_FLOATS[(k as usize) % EDGE_FLOATS.len()])
+                        }
+                        _ => Some(f64::from_bits(next())),
+                    };
+                    (idx, key)
+                })
+                .collect();
+            for descending in [false, true] {
+                let pool: Vec<_> = items
+                    .iter()
+                    .map(|&(idx, k)| cand_rate(idx, None, k, 1, None, k))
+                    .collect();
+                let got = rank_by(&pool, descending, |c| c.latency_ms);
+                let expected = if items.iter().all(|(_, k)| k.is_none()) {
+                    Verdict::Abstain
+                } else {
+                    Verdict::Prefer(oracle_order(&items, descending))
+                };
+                assert_eq!(
+                    got, expected,
+                    "n {n} round {round} descending {descending}: {items:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn least_busy_reproduces_the_original_comparator_at_the_usize_extremes() {
+    let domain = [
+        0,
+        1,
+        2,
+        3,
+        usize::MAX,
+        usize::MAX - 1,
+        usize::MAX - 2,
+        usize::MAX / 2,
+        1 << 63,
+    ];
+    for n in [1, 2, 5, 16, 17, 40] {
+        let items: Vec<(usize, Option<usize>)> = (0..n)
+            .map(|i| {
+                (
+                    (i * 5 + 3) % (n + 1),
+                    Some(domain[(i * 7 + n) % domain.len()]),
+                )
+            })
+            .collect();
+        let pool: Vec<_> = items
+            .iter()
+            .map(|&(idx, c)| cand(idx, None, None, c.unwrap(), None))
+            .collect();
+        assert_eq!(
+            rank("least_busy", &pool).unwrap(),
+            Verdict::Prefer(oracle_order(&items, true)),
+            "n {n}: {items:?}"
+        );
+    }
+}
