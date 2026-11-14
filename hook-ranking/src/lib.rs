@@ -24,7 +24,24 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod door;
+mod settings;
 
 use std::collections::BTreeMap;
 
@@ -168,6 +185,22 @@ pub const ALIAS: &str = "ranking";
 
 /// THE LINKED ENTRY: what a build that links the ranking hook registers on the hook axis — its
 /// door, the same door a dropped-in build of it exports. Its hook words are [`WORDS`].
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub mod linked {
     pub use crate::door::{door, MACRO_DOOR};
 }
