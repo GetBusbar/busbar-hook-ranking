@@ -76,7 +76,7 @@ const MARKS: &[MarkWord] = &marks();
 const REWRITES: &[Rewrite] = &[alias(ALIAS)];
 
 /// The catalogue code a refused `configure` is raised under (declared in `declares.json`).
-pub const CONFIGURE_REFUSED: &str = "BUSBAR-7150";
+pub(crate) const CONFIGURE_REFUSED: &str = "BUSBAR-7150";
 
 busbar_contract::statement_extensions!(
     EXTENSIONS: [
