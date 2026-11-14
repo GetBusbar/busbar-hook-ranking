@@ -24,6 +24,7 @@
 //!
 //! The Statement claims the strategy words ([`crate::WORDS`]) as hook word marks.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -36,9 +37,9 @@ use busbar_contract::abi::sdk::hook::{
     statement_with_tail, tail, ConfigureCheckpoint, Decoded, Hook, Verdict,
 };
 
-use crate::settings::Configuration;
 pub use crate::settings::Open;
-use crate::{rank_with_expected_units, ALIAS, NAME, WORDS};
+use crate::settings::{Configuration, Settings};
+use crate::{rank_index, ALIAS, NAME, STRATEGY_CHEAPEST, WORDS};
 
 /// How many ops one instance holds in flight; the host clamps. Ranking is CPU-only.
 pub const MAX_INFLIGHT: u32 = 64;
@@ -99,16 +100,36 @@ pub const STATEMENT: Statement = Statement {
     )
 };
 
-/// One opened ranking: its strategy index and the last applied version with its immutable
-/// expected-units profile. Cheapest snapshots strategy and profile under the configure mutex,
-/// then releases it before sorting; other strategies read only the atomic index. No logging or
-/// foreign call runs under this mutex.
+/// Set beside the strategy index in [`Ranking`]'s atomic when the live expected-units profile is
+/// known to be EMPTY (plane defaults). Only `open` and an applied configure set it, from the
+/// profile they install, in the same store as the index, so one load reads a consistent
+/// strategy/profile pair; a clear bit only means "read the profile under the mutex".
+const UNITS_EMPTY: usize = 1 << (usize::BITS - 1);
+
+/// The atomic state for strategy `index` with `units` live.
+pub(crate) fn state(index: usize, units: &BTreeMap<String, f64>) -> usize {
+    if units.is_empty() {
+        index | UNITS_EMPTY
+    } else {
+        index
+    }
+}
+
+/// One opened ranking: its strategy index (with [`UNITS_EMPTY`]) and the last applied version
+/// with its immutable expected-units profile. Cheapest over plane defaults and every other
+/// strategy read only the atomic; cheapest with an override profile snapshots strategy and
+/// profile under the configure mutex, then releases it before sorting. No logging or foreign call
+/// runs under this mutex.
 #[derive(Debug)]
 pub struct Ranking(pub(crate) AtomicUsize, pub(crate) Mutex<Configuration>);
 
 impl Ranking {
-    fn word(&self) -> &'static str {
-        WORDS[self.0.load(Ordering::Acquire)]
+    pub(crate) fn index(&self) -> usize {
+        self.0.load(Ordering::Acquire) & !UNITS_EMPTY
+    }
+
+    pub(crate) fn word(&self) -> &'static str {
+        WORDS[self.index()]
     }
 }
 
@@ -118,27 +139,26 @@ impl Hook for Ranking {
         view: &Decoded<'_>,
         _: &Op<'_, busbar_contract::plugin::markers::HookKind>,
     ) -> Poll<Verdict> {
-        let word = self.word();
-        if word != crate::POLICY_NAME_CHEAPEST {
-            return Poll::Ready(crate::rank(word, &view.candidates).unwrap_or(Verdict::Abstain));
+        let live = self.0.load(Ordering::Acquire);
+        let index = live & !UNITS_EMPTY;
+        if index != STRATEGY_CHEAPEST || live & UNITS_EMPTY != 0 {
+            // Plane defaults (or a strategy that reads no profile): no lock, no refcount.
+            return Poll::Ready(rank_index(index, &view.candidates, &BTreeMap::new()));
         }
-        let (word, expected_units) = {
+        let (index, expected_units) = {
             let applied = self.1.lock().unwrap_or_else(|e| e.into_inner());
-            (self.word(), Arc::clone(&applied.expected_units))
+            (self.index(), Arc::clone(&applied.expected_units))
         };
-        Poll::Ready(
-            rank_with_expected_units(word, &view.candidates, &expected_units)
-                .unwrap_or(Verdict::Abstain),
-        )
+        Poll::Ready(rank_index(index, &view.candidates, &expected_units))
     }
 
-    fn configure(&self, settings: &crate::settings::Settings, version: u64) -> Result<(), String> {
+    fn configure(&self, settings: &Settings, version: u64) -> Result<(), String> {
         self.apply_configuration(settings, version).map(|_| ())
     }
 
     fn configure_checkpoint(
         &self,
-        settings: &crate::settings::Settings,
+        settings: &Settings,
         version: u64,
     ) -> Result<Option<ConfigureCheckpoint>, String> {
         self.apply_configuration(settings, version).map(Some)

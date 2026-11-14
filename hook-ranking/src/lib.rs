@@ -53,49 +53,100 @@ const POLICY_NAME_FASTEST: &str = "fastest";
 const POLICY_NAME_LEAST_BUSY: &str = "least_busy";
 const POLICY_NAME_USAGE: &str = "usage";
 
-/// The one key order both directions share, a total order in three tiers: a number by
-/// `partial_cmp` (`reverse` for the descending rankings), then the index; then a `NaN` key, by
-/// index; then an absent key, by index.
-fn key_order<K: PartialOrd>(
-    (ia, ka): &(usize, Option<K>),
-    (ib, kb): &(usize, Option<K>),
-    reverse: bool,
-) -> std::cmp::Ordering {
-    let tier = |k: &Option<K>| match k {
-        Some(k) if k.partial_cmp(k).is_some() => 0_u8,
-        Some(_) => 1,
-        None => 2,
-    };
-    tier(ka).cmp(&tier(kb)).then_with(|| match (ka, kb) {
-        (Some(a), Some(b)) if tier(ka) == 0 => {
-            let (x, y) = if reverse { (b, a) } else { (a, b) };
-            x.partial_cmp(y)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(ia.cmp(ib))
+/// The sort key of an absent signal: after every number and every `NaN`.
+const KEY_ABSENT: u64 = u64::MAX;
+/// The sort key of a `NaN` signal: after every number, before every absent key.
+const KEY_NAN: u64 = u64::MAX - 1;
+
+/// The one key order both directions share, a total order in three tiers, folded into one `u64`
+/// so the sort compares `(key, idx)` integer pairs: a number in `partial_cmp` order (reversed for
+/// the descending rankings), then the index; then a `NaN` key, by index; then an absent key, by
+/// index.
+///
+/// A number maps through the IEEE-754 total-order bit trick (a set sign bit flips every bit,
+/// otherwise only the sign bit is set), after `-0.0` is folded onto `+0.0` so the two tie as
+/// `partial_cmp` has them. Every non-`NaN` encoding, reversed or not, lies in
+/// `[0x000F_FFFF_FFFF_FFFF, 0xFFF0_0000_0000_0000]`, below both sentinels.
+#[inline]
+fn f64_key(key: Option<f64>, descending: bool) -> u64 {
+    match key {
+        None => KEY_ABSENT,
+        Some(k) if k.is_nan() => KEY_NAN,
+        Some(k) => {
+            let bits = if k == 0.0 { 0 } else { k.to_bits() };
+            let ordered = if bits >> 63 == 1 {
+                !bits
+            } else {
+                bits | 1 << 63
+            };
+            if descending {
+                !ordered
+            } else {
+                ordered
+            }
         }
-        _ => ia.cmp(ib),
-    })
+    }
+}
+
+/// How many candidates are ordered in a stack buffer; a larger pool sorts in the heap buffer the
+/// verdict then reuses.
+const INLINE_RANK: usize = 16;
+
+/// The candidate order of `keyed` (`(key, idx)`, `len` items), smallest key first, ties by idx.
+/// One allocation either way: the verdict's own `Vec`.
+fn ordered(keyed: impl Iterator<Item = (u64, usize)>, len: usize) -> Verdict {
+    if len <= INLINE_RANK {
+        let mut buf = [(0_u64, 0_usize); INLINE_RANK];
+        let mut n = 0;
+        for (slot, item) in buf.iter_mut().zip(keyed) {
+            *slot = item;
+            n += 1;
+        }
+        let buf = &mut buf[..n];
+        buf.sort_unstable();
+        Verdict::Prefer(buf.iter().map(|&(_, idx)| idx).collect())
+    } else {
+        let mut buf: Vec<(u64, usize)> = Vec::with_capacity(len);
+        buf.extend(keyed);
+        buf.sort_unstable();
+        // Collected in place: the verdict reuses this allocation.
+        Verdict::Prefer(buf.into_iter().map(|(_, idx)| idx).collect())
+    }
 }
 
 /// Rank candidates by a key: smallest key first, or with `descending` the LARGEST signal first.
-fn rank_by<K: PartialOrd + Copy>(
+fn rank_by(
     candidates: &[DecodedCandidate<'_>],
     descending: bool,
-    key: impl Fn(&DecodedCandidate<'_>) -> Option<K>,
+    key: impl Fn(&DecodedCandidate<'_>) -> Option<f64>,
 ) -> Verdict {
     // Keep an all-absent pool allocation-free; only materialize keys when ranking. Each key is
     // evaluated once: the leading absent keys found by the scan are not recomputed.
     let mut keys = candidates.iter().map(|c| (c.idx, key(c)));
-    let Some((leading, first)) = keys.by_ref().enumerate().find(|(_, (_, k))| k.is_some()) else {
+    let Some((leading, (first_idx, first))) =
+        keys.by_ref().enumerate().find(|(_, (_, k))| k.is_some())
+    else {
         return Verdict::Abstain;
     };
-    let mut keyed: Vec<(usize, Option<K>)> = Vec::with_capacity(candidates.len());
-    keyed.extend(candidates[..leading].iter().map(|c| (c.idx, None)));
-    keyed.push(first);
-    keyed.extend(keys);
+    let keyed = candidates[..leading]
+        .iter()
+        .map(|c| (KEY_ABSENT, c.idx))
+        .chain(std::iter::once((f64_key(first, descending), first_idx)))
+        .chain(keys.map(|(idx, k)| (f64_key(k, descending), idx)));
+    ordered(keyed, candidates.len())
+}
 
-    keyed.sort_unstable_by(|a, b| key_order(a, b, descending));
-    Verdict::Prefer(keyed.into_iter().map(|(idx, _)| idx).collect())
+/// `least_busy`: the most `available_concurrency` first, ties by idx. The signal is always
+/// present, so only an empty pool abstains.
+fn rank_least_busy(candidates: &[DecodedCandidate<'_>]) -> Verdict {
+    if candidates.is_empty() {
+        return Verdict::Abstain;
+    }
+    // `usize` to `u64` is lossless on every supported target; `!` reverses the order.
+    let keyed = candidates
+        .iter()
+        .map(|c| (!(c.available_concurrency as u64), c.idx));
+    ordered(keyed, candidates.len())
 }
 
 /// Estimated routing cost from the plane's recipe. Unknown or malformed data never becomes
@@ -131,21 +182,33 @@ fn estimated_cost(
     }
 }
 
-/// Rank with the opened hook's per-class expected-units overrides.
+/// Rank with the opened hook's per-class expected-units overrides, by word (the door's `decide`
+/// ranks by its live index through [`rank_index`]).
+#[cfg(test)]
 pub(crate) fn rank_with_expected_units(
     name: &str,
     candidates: &[DecodedCandidate<'_>],
     expected_units: &BTreeMap<String, f64>,
 ) -> Option<Verdict> {
-    Some(match name {
-        POLICY_NAME_CHEAPEST => rank_by(candidates, false, |candidate| {
+    let index = WORDS.iter().position(|w| *w == name)?;
+    Some(rank_index(index, candidates, expected_units))
+}
+
+/// Rank by the strategy [`WORDS`]`[index]` (the door's live index: no word comparison per call).
+#[inline]
+pub(crate) fn rank_index(
+    index: usize,
+    candidates: &[DecodedCandidate<'_>],
+    expected_units: &BTreeMap<String, f64>,
+) -> Verdict {
+    match index {
+        STRATEGY_CHEAPEST => rank_by(candidates, false, |candidate| {
             estimated_cost(candidate, expected_units)
         }),
-        POLICY_NAME_FASTEST => rank_by(candidates, false, |c| c.latency_ms),
-        POLICY_NAME_LEAST_BUSY => rank_by(candidates, true, |c| Some(c.available_concurrency)),
-        POLICY_NAME_USAGE => rank_by(candidates, true, |c| c.rate_headroom),
-        _ => return None,
-    })
+        STRATEGY_FASTEST => rank_by(candidates, false, |c| c.latency_ms),
+        STRATEGY_LEAST_BUSY => rank_least_busy(candidates),
+        _ => rank_by(candidates, true, |c| c.rate_headroom),
+    }
 }
 
 /// Rank `candidates` by the strategy `name`, one of [`WORDS`]; `None` for a word this plugin does
@@ -162,10 +225,23 @@ pub(crate) fn rank_with_expected_units(
 /// * `usage`: most `rate_headroom` (the largest fraction of the governance rate budget still
 ///   available this window); a member with no headroom signal is demoted, and every member lacking
 ///   it Abstains (no rate limit in play).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn rank(name: &str, candidates: &[DecodedCandidate<'_>]) -> Option<Verdict> {
     rank_with_expected_units(name, candidates, &BTreeMap::new())
 }
+
+/// [`WORDS`] indices, in [`WORDS`] order.
+pub(crate) const STRATEGY_CHEAPEST: usize = 0;
+const STRATEGY_FASTEST: usize = 1;
+const STRATEGY_LEAST_BUSY: usize = 2;
+const _: () = assert!(
+    WORDS.len() == 4
+        && matches!(WORDS[STRATEGY_CHEAPEST].as_bytes(), b"cheapest")
+        && matches!(WORDS[STRATEGY_FASTEST].as_bytes(), b"fastest")
+        && matches!(WORDS[STRATEGY_LEAST_BUSY].as_bytes(), b"least_busy")
+        && matches!(WORDS[3].as_bytes(), b"usage")
+);
 
 /// The strategy words this plugin claims (its Statement's hook words).
 pub(crate) const WORDS: [&str; 4] = [

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use busbar_contract::abi::sdk::hook::{ConfigureCheckpoint, Hook, HookOpen};
 
-use crate::door::{Ranking, CONFIGURE_REFUSED};
+use crate::door::{state, Ranking, CONFIGURE_REFUSED};
 use crate::{ALIAS, WORDS};
 
 /// The settings document a push or `open` carries, as the SDK's `Hook::configure` hands it over.
@@ -20,6 +20,7 @@ pub(crate) type Settings = serde_json::Map<String, serde_json::Value>;
 /// Error returned when the configure checkpoint cannot be serialised.
 const CHECKPOINT_ENCODING_FAILED: &str = "ranking configuration checkpoint encoding failed";
 
+/// The last applied configure version and revision, with the immutable expected-units profile.
 #[derive(Debug, Default)]
 pub(crate) struct Configuration {
     pub(crate) version: u64,
@@ -45,7 +46,7 @@ impl Ranking {
                     &applied.expected_units,
                 );
             }
-            let index = selected_policy.unwrap_or_else(|| self.0.load(Ordering::Acquire));
+            let index = selected_policy.unwrap_or_else(|| self.index());
             let units = selected_units
                 .map(Arc::new)
                 .unwrap_or_else(|| Arc::clone(&applied.expected_units));
@@ -54,7 +55,7 @@ impl Ranking {
                 .checked_add(1)
                 .ok_or_else(|| "ranking configuration revision exhausted".to_string())?;
             let snapshot = checkpoint(revision, version, WORDS[index], &units)?;
-            self.0.store(index, Ordering::Release);
+            self.0.store(state(index, &units), Ordering::Release);
             applied.expected_units = units;
             applied.version = version;
             applied.revision = revision;
@@ -68,7 +69,8 @@ impl Ranking {
     }
 }
 
-pub(crate) fn checkpoint(
+/// The complete configuration checkpoint: the live policy word and expected-units profile.
+fn checkpoint(
     revision: u64,
     version: u64,
     policy: &str,
@@ -173,7 +175,7 @@ impl HookOpen for Open {
         // Refuse it here, in configure's words.
         checkpoint(1, 0, WORDS[index], &units).map_err(|why| format!("{ALIAS}: {why}"))?;
         Ok(Box::new(Ranking(
-            AtomicUsize::new(index),
+            AtomicUsize::new(state(index, &units)),
             Mutex::new(Configuration {
                 version: 0,
                 revision: 0,

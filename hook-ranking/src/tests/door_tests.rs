@@ -455,3 +455,50 @@ fn every_word_is_marked_once_in_order_as_a_hook_word() {
         (MARK_WORD_HOOK, 0, 8)
     );
 }
+
+/// The lock-free `decide` fast path reads plane defaults only when the atomic says the live
+/// profile is empty: every applied, stale and refused configure keeps that bit equal to the
+/// profile under the mutex, and a hand-built state without the bit only takes the locked path.
+#[test]
+fn the_empty_profile_bit_tracks_the_live_profile() {
+    let consistent = |hook: &Ranking| {
+        let live = hook.0.load(Ordering::Acquire);
+        let applied = hook.1.lock().unwrap();
+        assert!(
+            live & UNITS_EMPTY == 0 || applied.expected_units.is_empty(),
+            "the bit claims an empty profile over {:?}",
+            applied.expected_units
+        );
+        live & UNITS_EMPTY != 0
+    };
+    let hook = Ranking(AtomicUsize::new(0), Mutex::new(Configuration::default()));
+    assert!(
+        !consistent(&hook),
+        "a hand-built state never claims the fast path"
+    );
+    hook.configure(&map(r#"{"expected_units":{"work":2}}"#), 1)
+        .unwrap();
+    assert!(!consistent(&hook));
+    assert_eq!(hook.word(), "cheapest");
+    hook.configure(&map(r#"{"policy":"fastest"}"#), 2).unwrap();
+    assert!(
+        !consistent(&hook),
+        "a retained profile keeps the locked path"
+    );
+    assert_eq!(hook.word(), "fastest");
+    hook.configure(&map(r#"{"policy":"cheapest","expected_units":{}}"#), 3)
+        .unwrap();
+    assert!(consistent(&hook), "an empty profile restores the fast path");
+    assert_eq!(hook.word(), "cheapest");
+    hook.configure(&map(r#"{"expected_units":{"work":1}}"#), 2)
+        .unwrap();
+    assert!(consistent(&hook), "a stale push changes nothing");
+    assert!(hook
+        .configure(&map(r#"{"expected_units":{"work":-1}}"#), 4)
+        .is_err());
+    assert!(consistent(&hook), "a refused push changes nothing");
+    hook.configure(&map(r#"{"expected_units":{"work":1}}"#), 4)
+        .unwrap();
+    assert!(!consistent(&hook));
+    assert_eq!(hook.index(), STRATEGY_CHEAPEST);
+}
