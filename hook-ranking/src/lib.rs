@@ -103,12 +103,12 @@ fn ordered(keyed: impl Iterator<Item = (u64, usize)>, len: usize) -> Verdict {
             n += 1;
         }
         let buf = &mut buf[..n];
-        buf.sort_unstable();
+        buf.sort();
         Verdict::Prefer(buf.iter().map(|&(_, idx)| idx).collect())
     } else {
         let mut buf: Vec<(u64, usize)> = Vec::with_capacity(len);
         buf.extend(keyed);
-        buf.sort_unstable();
+        buf.sort();
         // Collected in place: the verdict reuses this allocation.
         Verdict::Prefer(buf.into_iter().map(|(_, idx)| idx).collect())
     }
