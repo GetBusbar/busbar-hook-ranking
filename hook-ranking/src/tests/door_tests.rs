@@ -322,7 +322,7 @@ fn checkpoint_exhaustion_and_size_refusals_commit_nothing() {
         Mutex::new(Configuration {
             version: 7,
             revision: u64::MAX,
-            expected_units: Arc::new(BTreeMap::from([("work".to_string(), 3.0)])),
+            expected_units: Arc::new([("work".to_string(), 3.0)].into_iter().collect()),
         }),
     );
     assert_eq!(

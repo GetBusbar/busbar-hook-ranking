@@ -48,7 +48,7 @@ use busbar_contract::abi::sdk::hook::HookOpen;
 pub const MAX_INFLIGHT: u32 = 64;
 
 /// An order gate that reads neither the prompt nor the caller.
-const TAIL: &Tail = &tail(CLASS_GATE, PROMPT_NO, USER_NO);
+pub(crate) const TAIL: &Tail = &tail(CLASS_GATE, PROMPT_NO, USER_NO);
 
 const fn word(w: &'static str) -> MarkWord {
     MarkWord {
@@ -70,10 +70,10 @@ const fn marks() -> [MarkWord; WORDS.len()] {
     out
 }
 
-const MARKS: &[MarkWord] = &marks();
+pub(crate) const MARKS: &[MarkWord] = &marks();
 
 /// The module name an operator writes, as the alias the registry holds beside [`NAME`].
-const REWRITES: &[Rewrite] = &[alias(ALIAS)];
+pub(crate) const REWRITES: &[Rewrite] = &[alias(ALIAS)];
 
 /// The catalogue code a refused `configure` is raised under (declared in `declares.json`).
 pub(crate) const CONFIGURE_REFUSED: &str = "BUSBAR-7150";

@@ -1503,17 +1503,37 @@ fn the_actual_image_is_refused_as_every_other_kind_through_both_origins() {
     other_kind_is_refused::<busbar_plugin_loader::dispatch::kinds::transport::Transport>();
 }
 
-#[allow(unsafe_code)]
 fn migrated_loader_cost_answer(p: &Plugin<Hook>, with_costs: bool) -> String {
     use busbar_contract::abi::hook::{
         CandidateDynamic, CandidateStatic, SignalEntry, SignalValue, CANDIDATE_HAS_COST_PER_MTOK,
         SIGNAL_TAG_BOOL, SIGNAL_TAG_F64, SIGNAL_TAG_STR,
     };
-    // SAFETY: these wire structs contain only integers, floats and pointers; zero is valid.
-    let mut candidates: [CandidateStatic; 2] = unsafe { std::mem::zeroed() };
-    // SAFETY: CandidateDynamic likewise consists entirely of zero-valid wire fields.
-    let mut dynamics: [CandidateDynamic; 2] = unsafe { std::mem::zeroed() };
-    candidates[1].idx = 1;
+    let empty = busbar_contract::abi::sdk::door::abi_str("");
+    let mut candidates = [0u32, 1].map(|idx| CandidateStatic {
+        idx,
+        _reserved: 0,
+        model: empty,
+        provider: empty,
+        weight: 0,
+        _reserved3: 0,
+        context_max: 0,
+        tier: empty,
+        cost_per_mtok: 0.0,
+        tags: std::ptr::null(),
+        tags_len: 0,
+        present: 0,
+        _reserved2: 0,
+    });
+    let mut dynamics = [(); 2].map(|()| CandidateDynamic {
+        latency_ms: 0.0,
+        available_concurrency: 0,
+        budget_remaining: 0,
+        rate_headroom: 0.0,
+        signals: std::ptr::null(),
+        signals_len: 0,
+        present: 0,
+        _reserved: 0,
+    });
     // The legacy scalar favors the opposite order and cannot supply a missing recipe.
     for (candidate, cost) in candidates.iter_mut().zip([2.0, 9.0]) {
         candidate.cost_per_mtok = cost;
@@ -1557,8 +1577,8 @@ fn migrated_loader_cost_answer(p: &Plugin<Hook>, with_costs: bool) -> String {
     let mut order = [u32::MAX; 2];
     let mut reject = [0u8; 64];
     let mut tags = [0u8; 64];
-    // SAFETY: DecideIn contains only zero-valid integers, floats, and pointers.
-    let mut input: busbar_contract::abi::hook::DecideIn = unsafe { std::mem::zeroed() };
+    let mut input: busbar_contract::abi::hook::DecideIn =
+        busbar_contract::abi::sdk::test_support::zeroed();
     input.head = in_head();
     let mut d = Frame::new(input, blank_out::<DecideOut>());
     d.input.request.request_id = 7;

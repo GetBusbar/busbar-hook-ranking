@@ -9,67 +9,21 @@ use crate::rank;
 use busbar_contract::abi::sdk::hook::{DecodedCandidate, Verdict};
 
 mod allocations {
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
+    use busbar_contract::work_count::Tally;
 
-    pub struct Counting;
-
-    thread_local! {
-        static COUNT: Cell<Option<usize>> = const { Cell::new(None) };
-    }
-
-    fn record() {
-        let _ = COUNT.try_with(|count| {
-            if let Some(n) = count.get() {
-                count.set(Some(n + 1));
-            }
-        });
-    }
-
-    // SAFETY: every allocation operation delegates unchanged to the system allocator.
-    unsafe impl GlobalAlloc for Counting {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            record();
-            // SAFETY: the caller supplies the layout required by GlobalAlloc.
-            unsafe { System.alloc(layout) }
-        }
-
-        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            record();
-            // SAFETY: the caller supplies the layout required by GlobalAlloc.
-            unsafe { System.alloc_zeroed(layout) }
-        }
-
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-            record();
-            // SAFETY: pointer, layout and size retain the caller's GlobalAlloc contract.
-            unsafe { System.realloc(ptr, layout, size) }
-        }
-
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            // SAFETY: pointer and layout retain the caller's GlobalAlloc contract.
-            unsafe { System.dealloc(ptr, layout) }
-        }
-    }
-
+    /// Heap allocations made by `call`. The SDK's `Counting` allocator counts process-wide;
+    /// nextest runs each test in its own process, so no other test's work lands in the window.
     pub fn during<T>(call: impl FnOnce() -> T) -> (T, usize) {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                COUNT.with(|count| count.set(None));
-            }
-        }
-        COUNT.with(|count| assert!(count.replace(Some(0)).is_none()));
-        let reset = Reset;
+        let before = Tally::now();
         let value = call();
-        let count = COUNT.with(|count| count.get().unwrap());
-        drop(reset);
-        (value, count)
+        let count = Tally::now().since(before).allocations;
+        (value, usize::try_from(count).unwrap())
     }
 }
 
 #[global_allocator]
-static ALLOCATOR: allocations::Counting = allocations::Counting;
+static ALLOCATOR: busbar_contract::work_count::Counting<std::alloc::System> =
+    busbar_contract::work_count::Counting(std::alloc::System);
 
 fn cost_signal(price: Option<f64>) -> busbar_contract::SignalBag {
     use busbar_contract::signal::route_cost::{append, Term};

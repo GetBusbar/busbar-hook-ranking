@@ -294,11 +294,9 @@ pub use door::{door, MACRO_DOOR};
 mod door_witness;
 
 #[cfg(test)]
-#[allow(unsafe_code)]
 #[path = "tests/determinism.rs"]
 mod determinism_tests;
 
 #[cfg(test)]
-#[allow(unsafe_code)]
 #[path = "tests/statement.rs"]
 mod statement_tests;
