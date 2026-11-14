@@ -11,14 +11,11 @@
 //! This crate is `deny`, not `forbid`: the export macro's `#[unsafe(no_mangle)]` is the one
 //! reviewed exemption (a `forbid` cannot be lifted for it). No other `unsafe` exists here.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub use busbar_hook_ranking::{door, MACRO_DOOR};
 
 /// The exported door, behind `dropped-in` (the cdylib build only): the macro's
 /// `#[unsafe(no_mangle)]` symbol is the one exemption.
 #[cfg(feature = "dropped-in")]
-#[allow(unsafe_code)]
-mod exported {
-    busbar_contract::export_door!(busbar_hook_ranking::door);
-}
+busbar_contract::export_door!(busbar_hook_ranking::door);
