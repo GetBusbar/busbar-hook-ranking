@@ -38,8 +38,11 @@ use busbar_contract::abi::sdk::hook::{
 };
 
 pub use crate::settings::Open;
+// The tests beside the door open hooks through the trait.
 use crate::settings::{Configuration, Settings};
 use crate::{rank_index, ALIAS, NAME, STRATEGY_CHEAPEST, WORDS};
+#[cfg(test)]
+use busbar_contract::abi::sdk::hook::HookOpen;
 
 /// How many ops one instance holds in flight; the host clamps. Ranking is CPU-only.
 pub const MAX_INFLIGHT: u32 = 64;
