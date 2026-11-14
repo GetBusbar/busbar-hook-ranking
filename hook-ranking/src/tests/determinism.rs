@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Ranking ties resolve by the candidate's stable `idx`, using `key_order` in
+//! Ranking ties resolve by the candidate's stable `idx`, using `f64_key` and `ordered` in
 //! `hook-ranking/src/lib.rs`. Non-monotone input indices distinguish this from preserving input
 //! order. Both full and partial ties are checked through `rank`, the public ranking entry point.
 
@@ -221,5 +221,29 @@ fn authoritative_unknown_costs_abstain_without_allocating() {
             count, 0,
             "unknown generic costs must not allocate while abstaining"
         );
+    }
+}
+
+/// A ranked answer allocates exactly once, the verdict's own order, whether the pool is ordered
+/// in the stack buffer or (past it) in the heap buffer the verdict then reuses.
+#[test]
+fn a_ranked_answer_allocates_only_its_order() {
+    for n in [1, 3, 16, 17, 40] {
+        let pool: Vec<_> = (0..n)
+            .map(|i| cand_tied((i * 7) % n, Some(i as f64 / 8.0)))
+            .collect();
+        for name in ["cheapest", "fastest", "least_busy", "usage"] {
+            let (decision, count) = allocations::during(|| {
+                std::hint::black_box(rank(
+                    std::hint::black_box(name),
+                    std::hint::black_box(&pool),
+                ))
+            });
+            assert!(
+                matches!(decision, Some(Verdict::Prefer(ref o)) if o.len() == n),
+                "{name}"
+            );
+            assert_eq!(count, 1, "{name} over {n} candidates");
+        }
     }
 }
