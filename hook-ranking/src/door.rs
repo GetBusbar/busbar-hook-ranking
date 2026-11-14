@@ -37,12 +37,7 @@ use busbar_contract::abi::sdk::hook::{
     statement_with_tail, tail, ConfigureCheckpoint, Decoded, Hook, Verdict,
 };
 
-pub use crate::settings::Open;
-// The tests beside the door open hooks through the trait.
-use crate::settings::{Configuration, Settings};
 use crate::{rank_index, ALIAS, NAME, STRATEGY_CHEAPEST, WORDS};
-#[cfg(test)]
-use busbar_contract::abi::sdk::hook::HookOpen;
 
 /// How many ops one instance holds in flight; the host clamps. Ranking is CPU-only.
 pub const MAX_INFLIGHT: u32 = 64;
@@ -118,6 +113,21 @@ pub(crate) fn state(index: usize, units: &BTreeMap<String, f64>) -> usize {
     }
 }
 
+/// Set beside the strategy index in [`Ranking`]'s atomic when the live expected-units profile is
+/// known to be EMPTY (plane defaults). Only `open` and an applied configure set it, from the
+/// profile they install, in the same store as the index, so one load reads a consistent
+/// strategy/profile pair; a clear bit only means "read the profile under the mutex".
+const UNITS_EMPTY: usize = 1 << (usize::BITS - 1);
+
+/// The atomic state for strategy `index` with `units` live.
+fn state(index: usize, units: &BTreeMap<String, f64>) -> usize {
+    if units.is_empty() {
+        index | UNITS_EMPTY
+    } else {
+        index
+    }
+}
+
 /// One opened ranking: its strategy index (with [`UNITS_EMPTY`]) and the last applied version
 /// with its immutable expected-units profile. Cheapest over plane defaults and every other
 /// strategy read only the atomic; cheapest with an override profile snapshots strategy and
@@ -127,12 +137,51 @@ pub(crate) fn state(index: usize, units: &BTreeMap<String, f64>) -> usize {
 pub struct Ranking(pub(crate) AtomicUsize, pub(crate) Mutex<Configuration>);
 
 impl Ranking {
-    pub(crate) fn index(&self) -> usize {
+    fn index(&self) -> usize {
         self.0.load(Ordering::Acquire) & !UNITS_EMPTY
     }
 
-    pub(crate) fn word(&self) -> &'static str {
+    fn word(&self) -> &'static str {
         WORDS[self.index()]
+    }
+
+    fn apply_configuration(
+        &self,
+        settings: &serde_json::Map<String, serde_json::Value>,
+        version: u64,
+    ) -> Result<ConfigureCheckpoint, String> {
+        let mut applied = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let result = (|| {
+            let selected_policy = configured(settings)?;
+            let selected_units = expected_units(settings)?;
+            if version < applied.version {
+                return checkpoint(
+                    applied.revision,
+                    applied.version,
+                    self.word(),
+                    &applied.expected_units,
+                );
+            }
+            let index = selected_policy.unwrap_or_else(|| self.index());
+            let units = selected_units
+                .map(Arc::new)
+                .unwrap_or_else(|| Arc::clone(&applied.expected_units));
+            let revision = applied
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| "ranking configuration revision exhausted".to_string())?;
+            let snapshot = checkpoint(revision, version, WORDS[index], &units)?;
+            self.0.store(state(index, &units), Ordering::Release);
+            applied.expected_units = units;
+            applied.version = version;
+            applied.revision = revision;
+            Ok(snapshot)
+        })();
+        drop(applied);
+        if let Err(why) = &result {
+            tracing::warn!(diag = %CONFIGURE_REFUSED, "{ALIAS}: configure() rejected: {why}");
+        }
+        result
     }
 }
 
@@ -165,6 +214,110 @@ impl Hook for Ranking {
         version: u64,
     ) -> Result<Option<ConfigureCheckpoint>, String> {
         self.apply_configuration(settings, version).map(Some)
+    }
+}
+
+/// The refusal (without the alias prefix: the caller adds it once) for an unknown setting.
+fn unknown_key(settings: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    match settings.keys().find(|k| !matches!(k.as_str(), "policy" | "expected_units")) {
+        Some(k) => Err(format!(
+            "unknown setting '{}' (settings are `policy` and `expected_units`; policy is one of {WORDS:?})",
+            k.escape_debug()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// A present override replaces the profile as a whole; an empty object restores plane defaults.
+fn expected_units(
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<BTreeMap<String, f64>>, String> {
+    let Some(value) = settings.get("expected_units") else {
+        return Ok(None);
+    };
+    let object = value.as_object().ok_or_else(|| {
+        "settings.expected_units must be an object mapping class names to finite non-negative numbers"
+            .to_string()
+    })?;
+    let mut units = BTreeMap::new();
+    for (class, value) in object {
+        if class.is_empty() {
+            return Err("settings.expected_units class names must not be empty".to_string());
+        }
+        let number = value
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or_else(|| {
+                format!(
+                    "settings.expected_units['{}'] must be a finite non-negative number",
+                    class.escape_debug()
+                )
+            })?;
+        units.insert(class.clone(), number);
+    }
+    Ok(Some(units))
+}
+
+/// `policy`'s value to its index in [`WORDS`], or the refusal in words (no alias prefix).
+fn policy_index(value: &serde_json::Value) -> Result<usize, String> {
+    let word = value
+        .as_str()
+        .ok_or_else(|| format!("settings.policy must be a string, one of {WORDS:?}"))?;
+    WORDS
+        .iter()
+        .position(|w| *w == word)
+        .ok_or_else(|| format!("no strategy '{}' (one of {WORDS:?})", word.escape_debug()))
+}
+
+/// The strategy part of `configure`: `Ok(None)` retains the word (no `policy` pushed),
+/// `Ok(Some(i))` selects [`WORDS`]`[i]`, and `Err` is the bare NACK reason. The caller validates
+/// the expected-units profile before committing either part.
+fn configured(
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<usize>, String> {
+    unknown_key(settings)?;
+    settings.get("policy").map(policy_index).transpose()
+}
+
+/// Opens a [`Ranking`] from `{"policy": "<word>"}`, with an optional `expected_units` map.
+#[derive(Debug)]
+pub struct Open;
+
+impl HookOpen for Open {
+    fn open(settings: &str) -> Result<Box<dyn Hook>, String> {
+        let settings = if settings.trim().is_empty() {
+            "{}"
+        } else {
+            settings
+        };
+        let doc: serde_json::Value = serde_json::from_str(settings)
+            .map_err(|e| format!("{ALIAS}: the settings are not JSON: {e}"))?;
+        let obj = doc.as_object().ok_or_else(|| {
+            format!(
+                "{ALIAS}: the settings must be an object {{\"policy\": \"<word>\"}}, optionally with `expected_units`; policy is one of {WORDS:?}"
+            )
+        })?;
+        unknown_key(obj).map_err(|why| format!("{ALIAS}: {why}"))?;
+        let index = policy_index(
+            obj.get("policy")
+                .ok_or_else(|| format!("{ALIAS}: settings.policy is required"))?,
+        )
+        .map_err(|why| format!("{ALIAS}: {why}"))?;
+        let units = expected_units(obj)
+            .map_err(|why| format!("{ALIAS}: {why}"))?
+            .unwrap_or_default();
+        // Every later configure answers with the complete checkpoint, so a profile that cannot be
+        // checkpointed with the opened policy would open and then NACK every push that keeps it.
+        // Refuse it here, in configure's words.
+        checkpoint(1, 0, WORDS[index], &units).map_err(|why| format!("{ALIAS}: {why}"))?;
+        Ok(Box::new(Ranking(
+            AtomicUsize::new(state(index, &units)),
+            Mutex::new(Configuration {
+                version: 0,
+                revision: 0,
+                expected_units: Arc::new(units),
+            }),
+        )))
     }
 }
 
