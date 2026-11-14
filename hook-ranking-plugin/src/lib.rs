@@ -15,7 +15,7 @@
 
 pub use busbar_hook_ranking::{door, MACRO_DOOR};
 
-/// The exported door, behind `dropped-in` (the cdylib build only): the macro's
-/// `#[unsafe(no_mangle)]` symbol is the one exemption.
+// The exported door, behind `dropped-in` (the cdylib build only): the macro's
+// `#[unsafe(no_mangle)]` symbol is the one exemption.
 #[cfg(feature = "dropped-in")]
 busbar_contract::export_door!(busbar_hook_ranking::door);
