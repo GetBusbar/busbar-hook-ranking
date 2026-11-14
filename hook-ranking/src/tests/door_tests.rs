@@ -4,6 +4,9 @@
 //! Tests for `hook-ranking/src/door.rs`.
 
 use super::*;
+use crate::settings::configured;
+use busbar_contract::abi::sdk::hook::HookOpen;
+use std::collections::BTreeMap;
 
 fn refusal(settings: &str) -> String {
     match <Open as HookOpen>::open(settings) {
