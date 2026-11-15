@@ -276,9 +276,10 @@ name = "busbar-hook-ranking"
 version = "1.6.0"
 dependencies = [
  "busbar-contract",
- "busbar-plugin-loader",
+ "busbar-plugin-test",
  "jsonschema",
  "serde_json",
+ "tokio",
  "tracing",
 ]
 
@@ -289,9 +290,9 @@ dependencies = [
  "busbar-contract",
  "busbar-hook-ranking",
  "busbar-hook-ranking-plugin",
- "busbar-plugin-loader",
  "busbar-plugin-test",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

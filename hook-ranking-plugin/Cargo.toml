@@ -35,12 +35,13 @@ busbar-contract = { workspace = true }
 [dev-dependencies]
 # The test build of this crate carries its dropped-in door (see `[features]`).
 busbar-hook-ranking-plugin = { path = ".", features = ["dropped-in"] }
-# The conformance tests load the linked door and dlopen the built cdylib over busbar's REAL loader:
-# dev-only, never in the shipped artifact. Ordinary integration tests exercise the actual doors.
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
 serde_json = { workspace = true }
+# `test_caller_binding()` for `Host::new` (the facade does not turn test-seal on for a repository).
 busbar-contract = { workspace = true, features = ["test-seal"] }
+# The facade: load and drive the doors with no unsafe (the repository's one busbar test dependency).
 busbar-plugin-test = { workspace = true }
+# The runtime the hook instance's async `decide` runs on.
+tokio = { workspace = true, features = ["rt", "time"] }
 
 [package.metadata.busbar.test-artifacts]
-cdylib = ["BUSBAR_TEST_RANKING_CDYLIB"]
+cdylib = []
