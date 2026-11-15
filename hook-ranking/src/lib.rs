@@ -289,7 +289,6 @@ mod tests;
 pub use door::{door, MACRO_DOOR};
 
 #[cfg(test)]
-#[allow(unsafe_code)]
 #[path = "tests/door_witness.rs"]
 mod door_witness;
 

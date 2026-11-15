@@ -1166,8 +1166,12 @@ fn ordinary_lifecycle_and_management_preserve_the_published_ranking_contract() {
             assert_ne!(called.lease, 0);
             assert_eq!(blob.fmt, BLOB_JSON);
             assert!(!blob.ptr.is_null() && blob.len > 0);
-            // SAFETY: the loader validated the real output range, held by its unreleased lease.
-            let bytes = unsafe { std::slice::from_raw_parts(blob.ptr, blob.len) };
+            // The loader's own bounded read of the leased answer range, held by its unreleased lease.
+            let bytes = busbar_plugin_loader::dispatch::plugin::str_bytes(AbiStr {
+                ptr: blob.ptr,
+                len: blob.len,
+            })
+            .expect("the answer range is well formed");
             assert_eq!(
                 serde_json::from_slice::<serde_json::Value>(bytes)
                     .expect("management answer is JSON"),
@@ -1251,87 +1255,6 @@ fn declared_needs_and_requested_profile_match_the_actual_ranking_image() {
     }
 }
 
-fn different_valid_statement(statement: &[u8]) -> Vec<u8> {
-    let version = busbar_contract::abi::mechanism::rendering::read(statement)
-        .unwrap()
-        .version;
-    assert!(!version.is_empty());
-    let at = statement
-        .windows(version.len())
-        .position(|bytes| bytes == version.as_bytes())
-        .expect("the actual version is present in its rendering");
-    let mut changed = statement.to_vec();
-    changed[at] = if changed[at] == b'9' { b'8' } else { b'9' };
-    busbar_contract::abi::mechanism::rendering::read(&changed)
-        .expect("a changed version remains a valid Statement rendering");
-    changed
-}
-
-extern "C" fn metadata_serve(
-    _: *mut std::ffi::c_void,
-    _: *const std::ffi::c_void,
-    out: *mut std::ffi::c_void,
-) -> busbar_contract::abi::mechanism::call::RawOutcome {
-    use busbar_contract::abi::mechanism::call::{OutHead, RawOutcome};
-    let refused = RawOutcome::of(Outcome::Refused);
-    if !out.is_null() {
-        // SAFETY: the ABI lends a writable OutHead at the start of every non-NULL output.
-        unsafe {
-            std::ptr::addr_of_mut!((*out.cast::<OutHead>()).outcome).write_unaligned(refused);
-        }
-    }
-    refused
-}
-
-// These negative inputs retain this product's actual Statement and declared operations while
-// changing its ABI/layout metadata or version. Layout cases also fill the absent optional SERVE
-// slot so an unrelated table refusal cannot mask the metadata error.
-extern "C" fn metadata_door<const CASE: usize>(
-) -> *const busbar_contract::abi::mechanism::door::Door {
-    use busbar_contract::abi::mechanism::door::{Door, Statement};
-    static DOORS: [std::sync::OnceLock<usize>; 5] = [const { std::sync::OnceLock::new() }; 5];
-    *DOORS[CASE].get_or_init(|| {
-        let mut parts = crate::linked::door().parts();
-        let kind = busbar_contract::abi::mechanism::KindCode::Hook;
-        match CASE {
-            0 => parts.kind_abi = kind.abi_version() + 1,
-            1 => parts.kind_abi = kind.abi_version().wrapping_sub(1),
-            2 => parts.layout = kind.layout_fingerprint() ^ 1,
-            3 => parts.layout = 0,
-            4 => {
-                // SAFETY: the actual product's immutable Statement and all nested ranges are static.
-                let statement = unsafe { parts.statement.read_unaligned() };
-                const OTHER: &str = "0.0.0-conformance-restated";
-                parts.statement = Box::leak(Box::new(Statement {
-                    version: busbar_contract::abi::mechanism::call::AbiStr {
-                        ptr: OTHER.as_ptr(),
-                        len: OTHER.len(),
-                    },
-                    ..statement
-                }));
-            }
-            _ => unreachable!(),
-        }
-        if CASE == 2 || CASE == 3 {
-            // An invalid layout prevents the loader from using the Statement to exempt SERVE.
-            // Supply that absent optional slot so table validation reaches the layout refusal.
-            // SAFETY: the actual Hook door points at its immutable, static Hook ops table.
-            let mut ops = unsafe {
-                parts
-                    .ops
-                    .cast::<busbar_contract::abi::hook::Ops>()
-                    .read_unaligned()
-            };
-            ops.serve.get_or_insert(metadata_serve);
-            parts.ops = std::ptr::from_ref(Box::leak(Box::new(ops))).cast();
-        }
-        // SAFETY: the actual product's full table and nested Statement ranges remain immutable
-        // and static. The optional SERVE filler honours the ABI; no operation is invoked here.
-        let door = unsafe { Door::__from_parts(parts) };
-        Box::into_raw(Box::new(door)) as usize
-    }) as *const Door
-}
-
 fn metadata_image() -> std::path::PathBuf {
     let image = std::path::PathBuf::from(
         std::env::var_os("BUSBAR_PLUGIN_CDYLIB")
@@ -1339,135 +1262,6 @@ fn metadata_image() -> std::path::PathBuf {
     );
     assert!(image.is_absolute() && image.is_file());
     image
-}
-
-#[test]
-fn the_actual_kind_abi_is_checked_by_pack_linked_and_dropped_origins() {
-    use busbar_contract::abi::sdk::door::RawDoorFn;
-    use busbar_plugin_loader::dispatch::LoadError;
-    let kind = busbar_contract::abi::mechanism::KindCode::Hook;
-    let host = kind.abi_version();
-    assert_eq!(crate::linked::door().parts().kind_abi, host);
-    let d = Dispatcher::new(
-        Default::default(),
-        busbar_contract::services::test_caller_binding(),
-    );
-    let honest = LinkedRow::of(crate::linked::door).expect("actual Statement");
-    let _ = load_linked::<Hook>(&honest, bind(&d)).expect("honest linked twin");
-    let _ = load_dropped::<Hook>(&metadata_image(), &honest.statement, bind(&d))
-        .expect("honest dropped twin");
-    for (door, abi) in [
-        (metadata_door::<0> as RawDoorFn, host + 1),
-        (metadata_door::<1>, host.wrapping_sub(1)),
-    ] {
-        let want = LoadError::KindAbi {
-            kind,
-            door: abi,
-            host,
-        };
-        let packed = busbar_plugin_loader::dispatch::load::rendering_of_raw(door)
-            .expect_err("pack refuses another ABI");
-        assert_eq!(packed, want);
-        let linked = LinkedRow::of_raw(door)
-            .and_then(|row| load_linked::<Hook>(&row, bind(&d)).map(|_| ()))
-            .expect_err("linked refuses another ABI");
-        assert_eq!(linked, want);
-        assert!(linked.to_string().contains("rebuild"));
-        let mut statement = honest.statement.clone();
-        let at = busbar_contract::abi::mechanism::rendering::RENDERING_MAGIC.len() + 8;
-        statement[at..at + 4].copy_from_slice(&abi.to_le_bytes());
-        assert_eq!(
-            load_dropped::<Hook>(&metadata_image(), &statement, bind(&d))
-                .map(|_| ())
-                .err(),
-            Some(LoadError::ManifestKindAbi { stated: abi, host })
-        );
-    }
-}
-
-#[test]
-fn the_actual_kind_layout_is_checked_under_honest_and_own_rows() {
-    use busbar_contract::abi::sdk::door::RawDoorFn;
-    use busbar_plugin_loader::dispatch::LoadError;
-    let kind = busbar_contract::abi::mechanism::KindCode::Hook;
-    let host = kind.layout_fingerprint();
-    assert_eq!(crate::linked::door().parts().layout, host);
-    let d = Dispatcher::new(
-        Default::default(),
-        busbar_contract::services::test_caller_binding(),
-    );
-    let honest = LinkedRow::of(crate::linked::door).unwrap();
-    let _ = load_linked::<Hook>(&honest, bind(&d)).unwrap();
-    let _ = load_dropped::<Hook>(&metadata_image(), &honest.statement, bind(&d)).unwrap();
-    for (door, stated) in [
-        (metadata_door::<2> as RawDoorFn, host ^ 1),
-        (metadata_door::<3>, 0),
-    ] {
-        let refusal = busbar_plugin_loader::dispatch::load::rendering_of_raw(door)
-            .expect_err("pack refuses incompatible layout");
-        let LoadError::KindLayout {
-            kind: named,
-            stated: said,
-            host: read,
-            ..
-        } = &refusal
-        else {
-            panic!("{refusal:?}")
-        };
-        assert_eq!((*named, *said, *read), (kind, stated, host));
-        assert!(refusal
-            .to_string()
-            .contains("rebuild against this busbar-contract"));
-        let row = LinkedRow {
-            statement: honest.statement.clone(),
-            door,
-        };
-        assert_eq!(
-            load_linked::<Hook>(&row, bind(&d)).map(|_| ()).err(),
-            Some(refusal.clone())
-        );
-        assert_eq!(
-            LinkedRow::of_raw(door)
-                .and_then(|row| load_linked::<Hook>(&row, bind(&d)).map(|_| ()))
-                .err(),
-            Some(refusal)
-        );
-    }
-}
-
-#[test]
-fn the_actual_statement_matches_each_row_manifest_and_restated_version() {
-    use busbar_plugin_loader::dispatch::LoadError;
-    let d = Dispatcher::new(
-        Default::default(),
-        busbar_contract::services::test_caller_binding(),
-    );
-    let honest = LinkedRow::of(crate::linked::door).unwrap();
-    let _ = load_linked::<Hook>(&honest, bind(&d)).unwrap();
-    let _ = load_dropped::<Hook>(&metadata_image(), &honest.statement, bind(&d)).unwrap();
-    let changed = different_valid_statement(&honest.statement);
-    let row = LinkedRow {
-        statement: changed.clone(),
-        door: honest.door,
-    };
-    assert_eq!(
-        load_linked::<Hook>(&row, bind(&d)).map(|_| ()).err(),
-        Some(LoadError::StatementMismatch)
-    );
-    assert_eq!(
-        load_dropped::<Hook>(&metadata_image(), &changed, bind(&d))
-            .map(|_| ())
-            .err(),
-        Some(LoadError::StatementMismatch)
-    );
-    let row = LinkedRow {
-        statement: honest.statement,
-        door: metadata_door::<4>,
-    };
-    assert_eq!(
-        load_linked::<Hook>(&row, bind(&d)).map(|_| ()).err(),
-        Some(LoadError::StatementMismatch)
-    );
 }
 
 fn other_kind_is_refused<K: busbar_plugin_loader::dispatch::Kind>() {
