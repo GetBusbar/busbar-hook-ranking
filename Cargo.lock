@@ -276,9 +276,10 @@ name = "busbar-hook-ranking"
 version = "1.6.0"
 dependencies = [
  "busbar-contract",
- "busbar-plugin-loader",
+ "busbar-plugin-test",
  "jsonschema",
  "serde_json",
+ "tokio",
  "tracing",
 ]
 
@@ -289,8 +290,9 @@ dependencies = [
  "busbar-contract",
  "busbar-hook-ranking",
  "busbar-hook-ranking-plugin",
- "busbar-plugin-loader",
+ "busbar-plugin-test",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -331,6 +333,15 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "busbar-plugin-test"
+version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar?rev=dee8d92de9979c35756184bf5b430ebf5d9c3c16#dee8d92de9979c35756184bf5b430ebf5d9c3c16"
+dependencies = [
+ "busbar-contract",
+ "busbar-plugin-loader",
 ]
 
 [[package]]
