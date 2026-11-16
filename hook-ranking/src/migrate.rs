@@ -15,7 +15,6 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use sonic_rs::RawNumber;
 
 use crate::rank::WORDS;
 
@@ -27,7 +26,7 @@ struct Bag {
     #[serde(default, deserialize_with = "present")]
     policy: Option<String>,
     #[serde(default, deserialize_with = "present")]
-    expected_units: Option<BTreeMap<String, RawNumber>>,
+    expected_units: Option<BTreeMap<String, f64>>,
 }
 
 /// `Some` for any value the field's type accepts, so that `null` is the type's refusal and not "absent".
@@ -101,17 +100,14 @@ pub(crate) fn convert(bytes: &[u8]) -> Result<Converted, String> {
 /// A present override replaces the profile as a whole; an empty object restores plane defaults. Every class
 /// name is non-empty and every value a finite, non-negative number.
 fn expected_units(
-    supplied: Option<BTreeMap<String, RawNumber>>,
+    supplied: Option<BTreeMap<String, f64>>,
 ) -> Result<BTreeMap<String, f64>, String> {
     let mut units = BTreeMap::new();
     for (class, raw) in supplied.unwrap_or_default() {
         if class.is_empty() {
             return Err("settings.expected_units class names must not be empty".to_owned());
         }
-        let number = raw
-            .as_str()
-            .parse::<f64>()
-            .ok()
+        let number = Some(raw)
             .filter(|v| v.is_finite() && *v >= 0.0)
             .ok_or_else(|| {
                 format!(
