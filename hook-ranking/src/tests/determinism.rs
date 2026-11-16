@@ -137,7 +137,7 @@ fn a_ranked_answer_orders_every_candidate_once() {
                 panic!("{name} over {n} candidates must prefer an order");
             };
             assert_eq!(order.len(), n, "{name} over {n} candidates");
-            order.sort_unstable();
+            order.sort();
             order.dedup();
             assert_eq!(order.len(), n, "{name} repeated a candidate over {n}");
         }
