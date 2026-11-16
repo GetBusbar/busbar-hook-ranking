@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Tests for `hook-ranking/src/lib.rs`.
+//! Tests for `hook-ranking/src/rank.rs`: the four rankings over decoded candidates.
 
 use super::*;
 
@@ -10,9 +10,9 @@ fn cand(
     cost: Option<f64>,
     lat: Option<f64>,
     conc: usize,
-    budget: Option<i64>,
-) -> DecodedCandidate<'static> {
-    cand_rate(idx, cost, lat, conc, budget, None)
+    _budget: Option<i64>,
+) -> Candidate<'static> {
+    cand_rate(idx, cost, lat, conc, None, None)
 }
 
 fn cand_rate(
@@ -20,35 +20,25 @@ fn cand_rate(
     cost: Option<f64>,
     lat: Option<f64>,
     conc: usize,
-    budget: Option<i64>,
+    _budget: Option<i64>,
     rate: Option<f64>,
-) -> DecodedCandidate<'static> {
-    DecodedCandidate {
+) -> Candidate<'static> {
+    Candidate {
         idx,
-        model: "m".into(),
-        provider: "p".into(),
-        weight: 1,
-        context_max: None,
-        tier: None,
-        cost_per_mtok: cost,
-        tags: Vec::new(),
         latency_ms: lat,
-        available_concurrency: conc,
-        budget_remaining: budget,
         rate_headroom: rate,
-        signals: {
-            let mut signals = busbar_contract::SignalBag::new();
-            route_cost::append(
-                &mut signals,
-                [route_cost::Term {
-                    class: "work",
-                    price_per_unit: cost,
-                    expected_units: 1.0,
-                }],
-            );
-            signals
-        },
+        available_concurrency: conc,
+        terms: vec![Term {
+            class: "work",
+            price_per_unit: cost,
+            expected_units: 1.0,
+        }],
     }
+}
+
+/// Rank by word under the plane defaults (no overrides).
+fn rank(name: &str, candidates: &[Candidate<'_>]) -> Option<Verdict> {
+    rank_word(name, candidates, &BTreeMap::new())
 }
 
 #[test]
@@ -139,7 +129,7 @@ fn the_claimed_words_are_the_four_strategies() {
 /// An empty candidate pool yields `Abstain` for every native (no candidates → no opinion → SWRR).
 #[test]
 fn all_natives_abstain_on_empty_pool() {
-    let empty: [DecodedCandidate<'_>; 0] = [];
+    let empty: [Candidate<'_>; 0] = [];
     for name in ["cheapest", "fastest", "least_busy", "usage"] {
         let d = rank(name, &empty).unwrap();
         assert_eq!(
@@ -192,18 +182,6 @@ fn usage_all_at_cap_ranks_by_idx() {
     ];
     let d = rank("usage", &cands).unwrap();
     assert_eq!(d, Verdict::Prefer(vec![0, 1]));
-}
-
-/// `cheapest` with EVERY candidate at weight-0 / no declared cost Abstains (no cost signal at all
-/// → fall through to SWRR). Weight is irrelevant to `cheapest`; it ranks on cost.
-#[test]
-fn cheapest_all_weight_zero_no_cost_abstains() {
-    let mut a = cand(0, None, None, 1, None);
-    a.weight = 0;
-    let mut b = cand(1, None, None, 1, None);
-    b.weight = 0;
-    let d = rank("cheapest", &[a, b]).unwrap();
-    assert_eq!(d, Verdict::Abstain);
 }
 
 /// `fastest` with EVERY candidate lacking a latency sample Abstains (mirrors `cheapest_all_unknown`).
@@ -320,14 +298,14 @@ fn shuffled(n: usize, key: impl Fn(usize) -> Option<f64>) -> Vec<Option<f64>> {
     (0..n).map(|i| key((i * 7) % n)).collect()
 }
 
-fn pool_latency(n: usize, key: impl Fn(usize) -> Option<f64>) -> Vec<DecodedCandidate<'static>> {
+fn pool_latency(n: usize, key: impl Fn(usize) -> Option<f64>) -> Vec<Candidate<'static>> {
     let ks = shuffled(n, &key);
     (0..n)
         .map(|i| cand((i * 7) % n, None, ks[i], 1, None))
         .collect()
 }
 
-fn pool_rate(n: usize, key: impl Fn(usize) -> Option<f64>) -> Vec<DecodedCandidate<'static>> {
+fn pool_rate(n: usize, key: impl Fn(usize) -> Option<f64>) -> Vec<Candidate<'static>> {
     let ks = shuffled(n, &key);
     (0..n)
         .map(|i| cand_rate((i * 7) % n, None, None, 1, None, ks[i]))
@@ -472,23 +450,67 @@ fn infinite_latency_is_ordered_and_nonfinite_costs_are_unknown() {
 }
 
 #[test]
+#[test]
 fn missing_recipes_never_use_scalar_costs_or_ignore_overrides() {
     let mut cands = [
         cand(0, Some(1.0), None, 1, None),
         cand(1, Some(9.0), None, 1, None),
     ];
     for candidate in &mut cands {
-        candidate.signals = busbar_contract::SignalBag::new();
+        candidate.terms.clear();
     }
     assert_eq!(rank("cheapest", &cands), Some(Verdict::Abstain));
     let overrides = BTreeMap::from([("work".to_owned(), 0.0)]);
     assert_eq!(
-        rank_with_expected_units("cheapest", &cands, &overrides),
+        rank_word("cheapest", &cands, &overrides),
         Some(Verdict::Abstain)
     );
-    // A known recipe stays ahead of a lower scalar on a candidate missing its recipe.
+    // A known recipe stays ahead of a candidate missing its recipe.
     cands[1] = cand(1, Some(9.0), None, 1, None);
     assert_eq!(rank("cheapest", &cands), Some(Verdict::Prefer(vec![1, 0])));
+}
+
+/// A per-class override replaces the plane's expected units for that class only, and an override that makes a
+/// candidate's total invalid (negative units) makes its cost unknown, never cheap.
+#[test]
+fn expected_units_overrides_replace_the_plane_units_by_class() {
+    let two_terms = |idx, input: f64, output: f64| Candidate {
+        idx,
+        latency_ms: None,
+        rate_headroom: None,
+        available_concurrency: 1,
+        terms: vec![
+            Term {
+                class: "input",
+                price_per_unit: Some(input),
+                expected_units: 10.0,
+            },
+            Term {
+                class: "output",
+                price_per_unit: Some(output),
+                expected_units: 1.0,
+            },
+        ],
+    };
+    // Plane defaults: a = 1*10 + 5*1 = 15, b = 2*10 + 1*1 = 21.
+    let cands = [two_terms(0, 1.0, 5.0), two_terms(1, 2.0, 1.0)];
+    assert_eq!(rank("cheapest", &cands), Some(Verdict::Prefer(vec![0, 1])));
+    // Output-heavy traffic: a = 10 + 5*100 = 510, b = 20 + 100 = 120.
+    let heavy = BTreeMap::from([("output".to_owned(), 100.0)]);
+    assert_eq!(
+        rank_word("cheapest", &cands, &heavy),
+        Some(Verdict::Prefer(vec![1, 0]))
+    );
+    // An override is only for `cheapest`: the other words ignore it.
+    assert_eq!(
+        rank_word("least_busy", &cands, &heavy),
+        Some(Verdict::Prefer(vec![0, 1]))
+    );
+    let negative = BTreeMap::from([("output".to_owned(), -1.0)]);
+    assert_eq!(
+        rank_word("cheapest", &cands, &negative),
+        Some(Verdict::Abstain)
+    );
 }
 
 #[test]

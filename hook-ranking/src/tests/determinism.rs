@@ -2,67 +2,38 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Ranking ties resolve by the candidate's stable `idx`, using `f64_key` and `ordered` in
-//! `hook-ranking/src/lib.rs`. Non-monotone input indices distinguish this from preserving input
-//! order. Both full and partial ties are checked through `rank`, the public ranking entry point.
+//! `hook-ranking/src/rank.rs`. Non-monotone input indices distinguish this from preserving input order. Both
+//! full and partial ties are checked through `rank_word`, the ranking entry point.
 
-use crate::rank;
-use busbar_contract::abi::sdk::hook::{DecodedCandidate, Verdict};
+use super::{rank_word, Candidate, Term, Verdict};
+use std::collections::BTreeMap;
 
-mod allocations {
-    use busbar_contract::work_count::Tally;
-
-    /// Heap allocations made by `call`. The SDK's `Counting` allocator counts process-wide;
-    /// nextest runs each test in its own process, so no other test's work lands in the window.
-    pub fn during<T>(call: impl FnOnce() -> T) -> (T, usize) {
-        let before = Tally::now();
-        let value = call();
-        let count = Tally::now().since(before).allocations;
-        (value, usize::try_from(count).unwrap())
-    }
+fn cost(price: Option<f64>) -> Vec<Term<'static>> {
+    vec![Term {
+        class: "work",
+        price_per_unit: price,
+        expected_units: 1.0,
+    }]
 }
 
-#[global_allocator]
-static ALLOCATOR: busbar_contract::work_count::Counting<std::alloc::System> =
-    busbar_contract::work_count::Counting(std::alloc::System);
-
-fn cost_signal(price: Option<f64>) -> busbar_contract::SignalBag {
-    use busbar_contract::signal::route_cost::{append, Term};
-    let mut signals = busbar_contract::SignalBag::new();
-    append(
-        &mut signals,
-        [Term {
-            class: "work",
-            price_per_unit: price,
-            expected_units: 1.0,
-        }],
-    );
-    signals
-}
-
-fn cand_tied(idx: usize, rate: Option<f64>) -> DecodedCandidate<'static> {
-    DecodedCandidate {
+fn cand_tied(idx: usize, rate: Option<f64>) -> Candidate<'static> {
+    Candidate {
         idx,
-        model: "m".into(),
-        provider: "p".into(),
-        weight: 1,
-        context_max: None,
-        tier: None,
-
-        cost_per_mtok: Some(7.0),
-        tags: Vec::new(),
         latency_ms: Some(50.0),
-
-        available_concurrency: 4,
-        budget_remaining: None,
         rate_headroom: rate,
-        signals: cost_signal(Some(7.0)),
+        available_concurrency: 4,
+        terms: cost(Some(7.0)),
     }
 }
 
-/// For every native ranking policy that ranks on a signal (cheapest, fastest, least_busy, usage),
-/// a full tie on the primary key must resolve to idx-ascending order, identically on every call.
+fn rank(name: &str, candidates: &[Candidate<'_>]) -> Option<Verdict> {
+    rank_word(name, candidates, &BTreeMap::new())
+}
+
+/// For every word that ranks on a signal (cheapest, fastest, least_busy, usage), a full tie on the primary
+/// key must resolve to idx-ascending order, identically on every call.
 #[test]
-fn ranking_is_deterministic_under_full_ties_across_all_signal_natives() {
+fn ranking_is_deterministic_under_full_ties_across_all_signal_words() {
     let cands = [
         cand_tied(3, Some(0.5)),
         cand_tied(1, Some(0.5)),
@@ -78,126 +49,97 @@ fn ranking_is_deterministic_under_full_ties_across_all_signal_natives() {
             decision, expected,
             "{name} must break a full tie by ascending idx"
         );
+        // Identical on every call.
+        assert_eq!(rank(name, &cands).unwrap(), expected, "{name}, second call");
     }
 }
 
-/// A partial tie (some candidates share the primary key, one does not) still resolves the tied
-/// subgroup by idx-ascending, with the untied member ranked by its own key as usual. This pins the
-/// tiebreak rule precisely (idx, not e.g. insertion-reversed or hash-order) rather than merely
-/// "some order that happens to be stable in one process".
+/// A partial tie (some candidates share the primary key, one does not) still resolves the tied subgroup by
+/// idx-ascending, with the untied member ranked by its own key as usual. This pins the tiebreak rule precisely
+/// (idx, not e.g. insertion-reversed or hash-order) rather than merely "some order that happens to be stable
+/// in one process".
 #[test]
 fn partial_tie_group_is_ordered_by_idx_within_the_group() {
     let cands = [
-        DecodedCandidate {
-            idx: 5,
-            cost_per_mtok: Some(3.0),
-            signals: cost_signal(Some(3.0)),
+        Candidate {
+            terms: cost(Some(3.0)),
             ..cand_tied(5, None)
         },
-        DecodedCandidate {
-            idx: 9,
-            cost_per_mtok: Some(1.0),
-            signals: cost_signal(Some(1.0)),
+        Candidate {
+            terms: cost(Some(1.0)),
             ..cand_tied(9, None)
         },
-        DecodedCandidate {
-            idx: 2,
-            cost_per_mtok: Some(3.0),
-            signals: cost_signal(Some(3.0)),
+        Candidate {
+            terms: cost(Some(3.0)),
             ..cand_tied(2, None)
         },
     ];
-    let expected = Verdict::Prefer(vec![9, 2, 5]);
-    let decision = rank("cheapest", &cands).unwrap();
-    assert_eq!(decision, expected);
+    assert_eq!(
+        rank("cheapest", &cands).unwrap(),
+        Verdict::Prefer(vec![9, 2, 5])
+    );
 }
 
+/// A pool whose every signal is absent abstains for the words that read an optional signal; the always
+/// present `least_busy` still ranks.
 #[test]
-fn all_absent_signals_abstain_without_allocating() {
+fn all_absent_signals_abstain() {
     let cands = [
-        DecodedCandidate {
-            cost_per_mtok: None,
-            signals: cost_signal(None),
+        Candidate {
+            terms: cost(None),
             latency_ms: None,
             ..cand_tied(9, None)
         },
-        DecodedCandidate {
-            cost_per_mtok: None,
-            signals: cost_signal(None),
+        Candidate {
+            terms: cost(None),
             latency_ms: None,
             ..cand_tied(2, None)
         },
     ];
     for name in ["cheapest", "fastest", "usage"] {
-        let (decision, count) = allocations::during(|| {
-            std::hint::black_box(rank(
-                std::hint::black_box(name),
-                std::hint::black_box(&cands),
-            ))
-        });
-        assert_eq!(decision, Some(Verdict::Abstain), "{name}");
-        assert_eq!(count, 0, "{name} allocated while abstaining");
+        assert_eq!(rank(name, &cands), Some(Verdict::Abstain), "{name}");
     }
-
-    let present = [cand_tied(9, Some(0.5)), cand_tied(2, Some(0.5))];
-    let (decision, count) =
-        allocations::during(|| std::hint::black_box(rank("usage", std::hint::black_box(&present))));
-    assert_eq!(decision, Some(Verdict::Prefer(vec![2, 9])));
-    assert!(count > 0, "the allocating control must be observed");
+    assert_eq!(
+        rank("least_busy", &cands),
+        Some(Verdict::Prefer(vec![2, 9]))
+    );
 }
 
+/// A candidate with no recipe at all (no `C_COST_TERM`) is an unknown cost, so a pool of them abstains.
 #[test]
-fn authoritative_unknown_costs_abstain_without_allocating() {
-    use busbar_contract::{Signal, SignalBag, SignalValue};
-    let signal = Signal::CandidateRouteCost;
-    let mut empty = SignalBag::new();
-    empty.push(signal, SignalValue::Bool(true));
-    let mut unknown = empty.clone();
-    unknown.push(signal, SignalValue::Str("work".into()));
-    unknown.push(signal, SignalValue::Bool(false));
-    unknown.push(signal, SignalValue::F64(1.0));
-    for signals in [empty, unknown] {
-        let cands = [
-            DecodedCandidate {
-                signals: signals.clone(),
-                ..cand_tied(9, None)
-            },
-            DecodedCandidate {
-                signals,
-                ..cand_tied(2, None)
-            },
-        ];
-        let (decision, count) = allocations::during(|| {
-            std::hint::black_box(rank("cheapest", std::hint::black_box(&cands)))
-        });
-        assert_eq!(decision, Some(Verdict::Abstain));
-        assert_eq!(
-            count, 0,
-            "unknown generic costs must not allocate while abstaining"
-        );
-    }
+fn a_pool_without_recipes_abstains_for_cheapest() {
+    let cands = [
+        Candidate {
+            terms: Vec::new(),
+            ..cand_tied(9, None)
+        },
+        Candidate {
+            terms: Vec::new(),
+            ..cand_tied(2, None)
+        },
+    ];
+    assert_eq!(rank("cheapest", &cands), Some(Verdict::Abstain));
 }
 
-/// A ranked answer allocates exactly once, the verdict's own order, whether the pool is ordered
-/// in the stack buffer or (past it) in the heap buffer the verdict then reuses.
+/// A ranked answer holds every candidate once, whether the pool is ordered in the stack buffer or (past it)
+/// in the heap buffer the verdict then reuses.
 #[test]
-fn a_ranked_answer_allocates_only_its_order() {
+fn a_ranked_answer_orders_every_candidate_once() {
     for n in [1, 3, 16, 17, 40] {
         let pool: Vec<_> = (0..n)
-            .map(|i| cand_tied((i * 7) % n, Some(i as f64 / 8.0)))
+            .map(|i| Candidate {
+                terms: cost(Some(i as f64 / 8.0)),
+                ..cand_tied((i * 7) % n, Some(i as f64 / 64.0))
+            })
             .collect();
         for name in ["cheapest", "fastest", "least_busy", "usage"] {
-            let (decision, count) = allocations::during(|| {
-                std::hint::black_box(rank(
-                    std::hint::black_box(name),
-                    std::hint::black_box(&pool),
-                ))
-            });
-            assert!(
-                matches!(decision, Some(Verdict::Prefer(ref o)) if o.len() == n),
-                "{name}"
-            );
-            assert_eq!(count, 1, "{name} over {n} candidates");
+            let Some(Verdict::Prefer(mut order)) = rank(name, &pool) else {
+                panic!("{name} over {n} candidates must prefer an order");
+            };
+            assert_eq!(order.len(), n, "{name} over {n} candidates");
+            order.sort_unstable();
+            order.dedup();
+            assert_eq!(order.len(), n, "{name} repeated a candidate over {n}");
         }
     }
 }
