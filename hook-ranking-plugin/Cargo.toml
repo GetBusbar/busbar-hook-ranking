@@ -9,39 +9,28 @@ publish.workspace = true
 description = "First-party signed kind:hook plugin cdylib: the ranking hook, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/."
 
 [lib]
-# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`), exporting `busbar_plugin_door`.
+# cdylib: the DROPPED-IN image (a signed tarball in `plugins/`), exporting `busbar_plugin`.
 # rlib: what `cargo test` links (a cdylib-only package builds a trivial test harness and never
-# produces the library). The dropped-in tests load the cdylib `BUSBAR_PLUGIN_CDYLIB` names.
+# produces the library). The conformance suites admit the release cdylib `BUSBAR_PLUGIN_CDYLIB` names.
 crate-type = ["cdylib", "rlib"]
 
 [features]
-# THE DROPPED-IN DOOR: `export_door!` emits the one C symbol `busbar_plugin_door`, and ONLY the
-# dropped-in cdylib may export it (compiled in = dropped in, one table: a busbar build that links
-# this crate as a row, alone or beside others, must carry no door symbol, or two doors in one
-# binary multiply define it under `lto = "fat"`). OFF by default; the dropped-in artifact is built
-# `cargo build --release -p busbar-hook-ranking-plugin --features dropped-in`; the tests' image is
-# also built with `--features dropped-in` (README "Tests") and named by `BUSBAR_PLUGIN_CDYLIB`.
+# THE DROPPED-IN EXPORT: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may
+# export it (compiled in = dropped in, one table: a busbar build that links this crate as a row, alone or
+# beside others, must carry no symbol, or two in one binary multiply define it under `lto = "fat"`). OFF by
+# default; CI's release cdylib step turns it on for the shipped artifact.
 dropped-in = []
 
 [lints]
 workspace = true
 
 [dependencies]
-# THE LOGIC, same repo: its `door::door` is the door this image exports. A busbar build that LINKS
-# the hook names the logic crate, which exports no symbol.
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-hook-ranking = { path = "../hook-ranking" }
-busbar-contract = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
-# The test build of this crate carries its dropped-in door (see `[features]`).
-busbar-hook-ranking-plugin = { path = ".", features = ["dropped-in"] }
-serde_json = { workspace = true }
-# `test_caller_binding()` for `Host::new` (the facade does not turn test-seal on for a repository).
-busbar-contract = { workspace = true, features = ["test-seal"] }
-# The facade: load and drive the doors with no unsafe (the repository's one busbar test dependency).
 busbar-plugin-test = { workspace = true }
-# The runtime the hook instance's async `decide` runs on.
-tokio = { workspace = true, features = ["rt", "time"] }
 
 [package.metadata.busbar.test-artifacts]
-cdylib = []
+cdylib = ["BUSBAR_TEST_RANKING_CDYLIB"]
