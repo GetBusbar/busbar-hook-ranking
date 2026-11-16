@@ -35,9 +35,11 @@ workspace = true
 
 [dev-dependencies]
 jsonschema = { workspace = true }
+# `test_caller_binding()` for `Host::new`; `work_count` for the allocation count in determinism.
 busbar-contract = { workspace = true, features = ["test-seal"] }
-
-busbar-plugin-loader = { workspace = true, features = ["test-support"] }
+busbar-plugin-test = { workspace = true }
+# The runtime the hook instance's async `decide` runs on.
+tokio = { workspace = true, features = ["rt", "time"] }
 
 # Owner test sources consumed only by the assembly test harness.
 [package.metadata.busbar.test-sources]
