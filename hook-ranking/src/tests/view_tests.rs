@@ -312,3 +312,60 @@ fn a_malformed_candidate_tail_is_refused() {
     let mut out = Reply::new();
     assert!(answer(v.as_bytes(), &plane_defaults(), &mut out).is_err());
 }
+
+mod allocation {
+    //! The request path borrows the view (DES-HOOK-BUFFERS §3): deciding a POINT_ROUTE allocates nothing
+    //! up to the inline ranking size, and above it only the one key buffer the ranking orders.
+
+    use busbar_plugin_test::Watch;
+
+    use super::*;
+
+    #[global_allocator]
+    static WATCH: Watch = Watch::new();
+
+    /// `n` candidates carrying every signal and a two-term cost recipe.
+    fn pool(n: u32) -> Vec<C> {
+        (0..n)
+            .map(|i| {
+                let mut cand = c(i);
+                cand.latency_ms = Some(u64::from(n - i));
+                cand.rate_headroom_ppm = Some(i * 1000);
+                cand.concurrency = i;
+                cand.terms = vec![
+                    ("work", Some(f64::from(n - i)), 1.0),
+                    ("cache", Some(1.0), 2.0),
+                ];
+                cand
+            })
+            .collect()
+    }
+
+    /// The blocks this thread allocates while answering a view of `n` candidates ranked by `word`.
+    fn allocs(word: &str, n: u32) -> usize {
+        let view = view(Some(word), &pool(n));
+        let units = plane_defaults();
+        let mut out = Reply::with_capacity(4096);
+        WATCH
+            .armed_here(b"", || {
+                answer(view.as_bytes(), &units, &mut out).expect("a well-formed view answers");
+            })
+            .allocs
+    }
+
+    #[test]
+    fn a_view_up_to_the_inline_size_is_decided_without_allocating() {
+        for word in WORDS {
+            for n in [0, 1, 16] {
+                assert_eq!(allocs(word, n), 0, "{word} with {n} candidates");
+            }
+        }
+    }
+
+    #[test]
+    fn a_larger_view_allocates_only_the_key_buffer() {
+        for word in WORDS {
+            assert_eq!(allocs(word, 17), 1, "{word}");
+        }
+    }
+}
