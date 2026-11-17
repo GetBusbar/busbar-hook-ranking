@@ -167,7 +167,7 @@ fn every_word_ranks_a_view_through_the_wire() {
         ("cheapest", vec![1, 0, 2]),
         ("fastest", vec![1, 2, 0]),
         ("least_busy", vec![1, 2, 0]),
-        ("usage", vec![1, 0, 2]),
+        ("usage", vec![0, 1, 2]),
     ] {
         assert_eq!(
             answered(&view(Some(word), &pool), &plane_defaults()),
@@ -364,8 +364,16 @@ mod allocation {
 
     #[test]
     fn a_larger_view_allocates_only_the_key_buffer() {
-        for word in WORDS {
+        for word in ["cheapest", "fastest", "least_busy"] {
             assert_eq!(allocs(word, 17), 1, "{word}");
+        }
+    }
+
+    /// `usage` has no order to compute (DES-HOOK-BUFFERS r2 §4.1): no key buffer at any size.
+    #[test]
+    fn usage_never_allocates() {
+        for n in [0, 1, 16, 17, 64] {
+            assert_eq!(allocs("usage", n), 0, "{n} candidates");
         }
     }
 }

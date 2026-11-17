@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The ranking: `cheapest` / `fastest` / `least_busy` / `usage`, each a small sync sort over the candidates a
-//! POINT_ROUTE view carries (IF §8.4). The strategy word is the view's `FACT_TEXT(S_ROUTING_POLICY)`; the four
-//! words are the hook words the plugin declares (`D_WORD`). `weighted` is NOT a word of this plugin: it is the
-//! engine's non-removable inline SWRR floor, and this plugin never ranks it.
+//! The ranking: `cheapest` / `fastest` / `least_busy`, each a small sync sort over the candidates a POINT_ROUTE
+//! view carries (IF §8.4), and `usage`, which has no order to compute: core sends one (principal, pool) rate
+//! headroom on every candidate, so `usage` keeps view order, the candidates carrying it first. The strategy
+//! word is the view's `FACT_TEXT(S_ROUTING_POLICY)`; the four words are the hook words the plugin declares
+//! (`D_WORD`). `weighted` is NOT a word of this plugin: it is the engine's non-removable inline SWRR floor,
+//! and this plugin never ranks it.
 //!
 //! All rankings are SYNC and never touch async or I/O. An absent key (its `C_HAS_*` bit clear) is demoted to
 //! the end, still reachable; present keys compare by `partial_cmp`, so `-0.0` ties `+0.0` and an infinity is
@@ -67,30 +69,25 @@ const KEY_ABSENT: u64 = u64::MAX;
 /// The sort key of a `NaN` signal: after every number, before every absent key.
 const KEY_NAN: u64 = u64::MAX - 1;
 
-/// The one key order both directions share, a total order in three tiers, folded into one `u64` so the sort
-/// compares `(key, idx)` integer pairs: a number in `partial_cmp` order (reversed for the descending
-/// rankings), then the index; then a `NaN` key, by index; then an absent key, by index.
+/// The one key order, a total order in three tiers, folded into one `u64` so the sort compares `(key, idx)`
+/// integer pairs: a number in `partial_cmp` order, then the index; then a `NaN` key, by index; then an
+/// absent key, by index.
 ///
 /// A number maps through the IEEE-754 total-order bit trick (a set sign bit flips every bit, otherwise only
 /// the sign bit is set), after `-0.0` is folded onto `+0.0` so the two tie as `partial_cmp` has them. Every
-/// non-`NaN` encoding, reversed or not, lies in `[0x000F_FFFF_FFFF_FFFF, 0xFFF0_0000_0000_0000]`, below both
+/// non-`NaN` encoding lies in `[0x000F_FFFF_FFFF_FFFF, 0xFFF0_0000_0000_0000]`, below both
 /// sentinels.
 #[inline]
-fn f64_key(key: Option<f64>, descending: bool) -> u64 {
+fn f64_key(key: Option<f64>) -> u64 {
     match key {
         None => KEY_ABSENT,
         Some(k) if k.is_nan() => KEY_NAN,
         Some(k) => {
             let bits = if k == 0.0 { 0 } else { k.to_bits() };
-            let ordered = if bits >> 63 == 1 {
+            if bits >> 63 == 1 {
                 !bits
             } else {
                 bits | 1 << 63
-            };
-            if descending {
-                !ordered
-            } else {
-                ordered
             }
         }
     }
@@ -99,11 +96,14 @@ fn f64_key(key: Option<f64>, descending: bool) -> u64 {
 /// How many candidates are ordered in a stack buffer; a larger pool is ordered in one heap buffer.
 const INLINE_RANK: usize = 16;
 
-/// A ranking's answer: no opinion (the default SWRR), or the `(key, idx)` pairs in order, best first: up
-/// to [`INLINE_RANK`] of them on the stack, more in the one key buffer.
+/// A ranking's answer: no opinion (the default SWRR); the `(key, idx)` pairs in order, best first, up to
+/// [`INLINE_RANK`] of them on the stack and more in the one key buffer; or (`usage`) the view's own order,
+/// the candidates carrying the rate headroom first.
 pub(crate) struct Order {
     /// `false`: no opinion.
     prefer: bool,
+    /// The view's order, headroom first; no pairs.
+    by_headroom: bool,
     inline: [(u64, usize); INLINE_RANK],
     inline_len: usize,
     /// Empty unless more than [`INLINE_RANK`] candidates were ordered.
@@ -115,21 +115,53 @@ impl Order {
     pub(crate) const fn abstain() -> Self {
         Self {
             prefer: false,
+            by_headroom: false,
             inline: [(0, 0); INLINE_RANK],
             inline_len: 0,
             heap: Vec::new(),
         }
     }
 
-    /// The ordered pairs; `None` for no opinion.
-    pub(crate) fn sorted(&self) -> Option<&[(u64, usize)]> {
-        if !self.prefer {
-            None
-        } else if self.heap.is_empty() {
-            Some(&self.inline[..self.inline_len])
+    /// The ordered pairs (none for the view's order).
+    fn pairs(&self) -> &[(u64, usize)] {
+        if self.heap.is_empty() {
+            &self.inline[..self.inline_len]
         } else {
-            Some(&self.heap)
+            &self.heap
         }
+    }
+
+    /// The preferred candidate indices, best first, over the `candidates` this order was computed from;
+    /// `None` for no opinion.
+    pub(crate) fn indices<'o, C, I>(
+        &'o self,
+        candidates: I,
+    ) -> Option<impl Iterator<Item = usize> + Clone + 'o>
+    where
+        C: Signals,
+        I: Iterator<Item = C> + Clone + 'o,
+    {
+        if !self.prefer {
+            return None;
+        }
+        // The view's order is read only for `usage`; otherwise no candidate is read again.
+        let view = if self.by_headroom { usize::MAX } else { 0 };
+        let present = candidates
+            .clone()
+            .take(view)
+            .filter(|c| c.rate_headroom().is_some())
+            .map(|c| c.idx());
+        let absent = candidates
+            .take(view)
+            .filter(|c| c.rate_headroom().is_none())
+            .map(|c| c.idx());
+        Some(
+            self.pairs()
+                .iter()
+                .map(|&(_, idx)| idx)
+                .chain(present)
+                .chain(absent),
+        )
     }
 }
 
@@ -148,7 +180,7 @@ fn ordered(keyed: impl Iterator<Item = (u64, usize)>, len: usize) -> Order {
             prefer: true,
             inline: buf,
             inline_len: n,
-            heap: Vec::new(),
+            ..Order::abstain()
         }
     } else {
         let mut buf: Vec<(u64, usize)> = Vec::with_capacity(len);
@@ -162,12 +194,8 @@ fn ordered(keyed: impl Iterator<Item = (u64, usize)>, len: usize) -> Order {
     }
 }
 
-/// Order candidates by a key: smallest key first, or with `descending` the LARGEST signal first.
-pub(crate) fn order_by<C, I>(
-    candidates: I,
-    descending: bool,
-    key: impl Fn(&C) -> Option<f64>,
-) -> Order
+/// Order candidates by a key: smallest key first.
+pub(crate) fn order_by<C, I>(candidates: I, key: impl Fn(&C) -> Option<f64>) -> Order
 where
     C: Signals,
     I: Iterator<Item = C> + ExactSizeIterator + Clone,
@@ -184,9 +212,29 @@ where
     let keyed = candidates
         .take(leading)
         .map(|c| (KEY_ABSENT, c.idx()))
-        .chain(std::iter::once((f64_key(first, descending), first_idx)))
-        .chain(keys.map(|(idx, k)| (f64_key(k, descending), idx)));
+        .chain(std::iter::once((f64_key(first), first_idx)))
+        .chain(keys.map(|(idx, k)| (f64_key(k), idx)));
     ordered(keyed, len)
+}
+
+/// `usage`: core sends one rate headroom, the (principal, pool) one, on every candidate, so there is no order
+/// to compute (DES-HOOK-BUFFERS r2 §4.1). With the signal on any candidate the answer is the view's order,
+/// the candidates carrying it first ([`Order::indices`]); with it on none, no opinion. Nothing is sorted or
+/// buffered.
+fn order_usage<C, I>(mut candidates: I) -> Order
+where
+    C: Signals,
+    I: Iterator<Item = C>,
+{
+    if candidates.any(|c| c.rate_headroom().is_some()) {
+        Order {
+            prefer: true,
+            by_headroom: true,
+            ..Order::abstain()
+        }
+    } else {
+        Order::abstain()
+    }
 }
 
 /// `least_busy`: the most `available_concurrency` first, ties by idx. The signal is always present, so only
@@ -238,10 +286,10 @@ where
     I: Iterator<Item = C> + ExactSizeIterator + Clone,
 {
     match index {
-        STRATEGY_CHEAPEST => order_by(candidates, false, |c| c.cost(expected_units)),
-        STRATEGY_FASTEST => order_by(candidates, false, |c| c.latency_ms()),
+        STRATEGY_CHEAPEST => order_by(candidates, |c| c.cost(expected_units)),
+        STRATEGY_FASTEST => order_by(candidates, |c| c.latency_ms()),
         STRATEGY_LEAST_BUSY => order_least_busy(candidates),
-        _ => order_by(candidates, true, |c| c.rate_headroom()),
+        _ => order_usage(candidates),
     }
 }
 
@@ -255,9 +303,9 @@ where
 /// * `fastest`: lowest measured rolling-EWMA `latency_ms`; a member with no sample is demoted.
 /// * `least_busy`: most `available_concurrency`; the signal is always present, so it Abstains only on an
 ///   empty pool.
-/// * `usage`: most `rate_headroom` (the largest fraction of the governance rate budget still available this
-///   window); a member with no headroom signal is demoted, and every member lacking it Abstains (no rate limit
-///   in play).
+/// * `usage`: the view's order, the members carrying the governance rate headroom first (core sends the one
+///   (principal, pool) headroom on every member, so there is nothing to order by); a member with no headroom
+///   signal is demoted, and every member lacking it Abstains (no rate limit in play).
 pub(crate) fn order_word<C, I>(
     word: &str,
     candidates: I,
@@ -448,11 +496,19 @@ pub(crate) fn write_prefer(
     })
 }
 
-/// Writes an [`Order`].
-pub(crate) fn write_order(w: &mut impl Writer, order: &Order) -> Result<(), Full> {
-    match order.sorted() {
+/// Writes an [`Order`] computed over `candidates`.
+pub(crate) fn write_order<'o, C, I>(
+    w: &mut impl Writer,
+    order: &'o Order,
+    candidates: I,
+) -> Result<(), Full>
+where
+    C: Signals,
+    I: Iterator<Item = C> + Clone + 'o,
+{
+    match order.indices(candidates) {
         None => write_abstain(w),
-        Some(sorted) => write_prefer(w, sorted.iter().map(|&(_, idx)| idx)),
+        Some(indices) => write_prefer(w, indices),
     }
 }
 
@@ -467,9 +523,9 @@ pub(crate) fn answer(
     let view = validate(view)?;
     let order = view
         .word
-        .and_then(|word| order_word(word, view.candidates, expected_units))
+        .and_then(|word| order_word(word, view.candidates.clone(), expected_units))
         .unwrap_or_else(Order::abstain);
-    write_order(w, &order)?;
+    write_order(w, &order, view.candidates)?;
     Ok(())
 }
 

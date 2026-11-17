@@ -81,10 +81,11 @@ fn least_busy_prefers_most_headroom() {
     assert_eq!(d, Verdict::Prefer(vec![1, 2, 0]));
 }
 
-/// `usage` ranks DESCENDING by `rate_headroom` (most rate-limit headroom first), demoting a
-/// candidate with no headroom signal (`None`) to last but keeping it reachable.
+/// `usage` reads one headroom per view (core sends the (principal, pool) headroom on every candidate),
+/// so it has no order to compute: the candidates carrying the signal, in view order, then a candidate
+/// with no headroom signal (`None`), demoted to last but kept reachable (DES-HOOK-BUFFERS r2 §4.1).
 #[test]
-fn usage_orders_by_rate_headroom_demoting_unknown() {
+fn usage_prefers_candidates_with_headroom_in_view_order_demoting_unknown() {
     let cands = [
         cand_rate(0, None, None, 1, None, Some(0.10)),
         cand_rate(1, None, None, 1, None, Some(0.90)),
@@ -92,7 +93,16 @@ fn usage_orders_by_rate_headroom_demoting_unknown() {
         cand_rate(3, None, None, 1, None, Some(0.50)),
     ];
     let d = rank("usage", &cands).unwrap();
-    assert_eq!(d, Verdict::Prefer(vec![1, 3, 0, 2]));
+    assert_eq!(d, Verdict::Prefer(vec![0, 1, 3, 2]));
+
+    // A present signal is present whatever its value, `NaN` included; view order is kept, not idx order.
+    let cands = [
+        cand_rate(5, None, None, 1, None, None),
+        cand_rate(3, None, None, 1, None, Some(f64::NAN)),
+        cand_rate(1, None, None, 1, None, Some(0.25)),
+    ];
+    let d = rank("usage", &cands).unwrap();
+    assert_eq!(d, Verdict::Prefer(vec![3, 1, 5]));
 }
 
 /// `usage` Abstains when EVERY candidate lacks the rate-headroom signal (no rate limit in play),
@@ -244,7 +254,7 @@ fn numeric_order(keys: &[Option<f64>], descending: bool) -> Vec<usize> {
     keyed.into_iter().map(|(i, _)| i).collect()
 }
 
-/// Ascending and descending signal rankings use numeric order and index ties across the
+/// The ascending signal rankings use numeric order and index ties across the
 /// sort's small-slice boundary, including zeros, infinities and absent signals.
 #[test]
 fn a_pool_without_nan_uses_numeric_order_and_index_ties() {
@@ -276,17 +286,6 @@ fn a_pool_without_nan_uses_numeric_order_and_index_ties() {
                 Verdict::Prefer(numeric_order(&ks, false)),
                 "ascending, seed {seed}, n {n}: {ks:?}"
             );
-            let mut rate: Vec<_> = ks
-                .iter()
-                .enumerate()
-                .map(|(i, k)| cand_rate(i, None, None, 1, None, *k))
-                .collect();
-            rate.reverse();
-            assert_eq!(
-                rank("usage", &rate).unwrap(),
-                Verdict::Prefer(numeric_order(&ks, true)),
-                "descending, seed {seed}, n {n}: {ks:?}"
-            );
         }
     }
 }
@@ -302,13 +301,6 @@ fn pool_latency(n: usize, key: impl Fn(usize) -> Option<f64>) -> Vec<Candidate<'
     let ks = shuffled(n, &key);
     (0..n)
         .map(|i| cand((i * 7) % n, None, ks[i], 1, None))
-        .collect()
-}
-
-fn pool_rate(n: usize, key: impl Fn(usize) -> Option<f64>) -> Vec<Candidate<'static>> {
-    let ks = shuffled(n, &key);
-    (0..n)
-        .map(|i| cand_rate((i * 7) % n, None, None, 1, None, ks[i]))
         .collect()
 }
 
@@ -345,18 +337,6 @@ fn a_nan_key_ranks_after_the_numbers_and_before_the_absent() {
         Verdict::Prefer(want),
         "ascending"
     );
-
-    present.sort_by_key(|i| (std::cmp::Reverse(i % 4), *i));
-    let want: Vec<usize> = present
-        .iter()
-        .copied()
-        .chain(tail.iter().copied())
-        .collect();
-    assert_eq!(
-        rank("usage", &pool_rate(N, key)).unwrap(),
-        Verdict::Prefer(want),
-        "descending"
-    );
 }
 
 /// A NaN latency is kept in a deterministic tier after numbers and before absent signals.
@@ -382,9 +362,9 @@ fn an_all_nan_pool_ranks_by_index_and_ahead_of_absent() {
     );
 }
 
-/// THE IDX TIE-BREAK, with candidates handed in NON-idx order: equal keys order by idx, in the
-/// ascending and the descending rankings, and the absent group orders by idx, so the answer is the
-/// comparator's and not the input's.
+/// THE IDX TIE-BREAK, with candidates handed in NON-idx order: equal keys order by idx in the
+/// signal rankings, and the absent group orders by idx, so the answer is the comparator's and not the
+/// input's. `usage` has no comparator: it keeps view order, headroom first (DES-HOOK-BUFFERS r2 §4.1).
 #[test]
 fn ties_and_the_absent_group_break_by_idx_whatever_the_input_order() {
     let cands = [
@@ -410,7 +390,7 @@ fn ties_and_the_absent_group_break_by_idx_whatever_the_input_order() {
     ];
     assert_eq!(
         rank("usage", &rates).unwrap(),
-        Verdict::Prefer(vec![3, 1, 4, 0, 2, 5])
+        Verdict::Prefer(vec![4, 1, 3, 5, 2, 0])
     );
     let busy = [
         cand(2, None, None, 3, None),
@@ -520,7 +500,7 @@ fn rank_by_evaluates_each_candidate_key_exactly_once() {
         .map(|i| cand(i, None, (i == 4).then_some(1.0), 0, None))
         .collect();
     let calls = std::cell::Cell::new(0_usize);
-    let verdict = rank_by(&pool, false, |c| {
+    let verdict = rank_by(&pool, |c| {
         calls.set(calls.get() + 1);
         c.latency_ms
     });
@@ -529,7 +509,7 @@ fn rank_by_evaluates_each_candidate_key_exactly_once() {
 
     let calls = std::cell::Cell::new(0_usize);
     let none: Vec<_> = (0..3).map(|i| cand(i, None, None, 0, None)).collect();
-    let verdict = rank_by(&none, false, |c| {
+    let verdict = rank_by(&none, |c| {
         calls.set(calls.get() + 1);
         c.latency_ms
     });
@@ -626,22 +606,17 @@ fn the_folded_sort_key_reproduces_the_original_comparator() {
                     (idx, key)
                 })
                 .collect();
-            for descending in [false, true] {
-                let pool: Vec<_> = items
-                    .iter()
-                    .map(|&(idx, k)| cand_rate(idx, None, k, 1, None, k))
-                    .collect();
-                let got = rank_by(&pool, descending, |c| c.latency_ms);
-                let expected = if items.iter().all(|(_, k)| k.is_none()) {
-                    Verdict::Abstain
-                } else {
-                    Verdict::Prefer(oracle_order(&items, descending))
-                };
-                assert_eq!(
-                    got, expected,
-                    "n {n} round {round} descending {descending}: {items:?}"
-                );
-            }
+            let pool: Vec<_> = items
+                .iter()
+                .map(|&(idx, k)| cand_rate(idx, None, k, 1, None, k))
+                .collect();
+            let got = rank_by(&pool, |c| c.latency_ms);
+            let expected = if items.iter().all(|(_, k)| k.is_none()) {
+                Verdict::Abstain
+            } else {
+                Verdict::Prefer(oracle_order(&items, false))
+            };
+            assert_eq!(got, expected, "n {n} round {round}: {items:?}");
         }
     }
 }

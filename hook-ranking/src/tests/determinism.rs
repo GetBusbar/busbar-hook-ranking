@@ -30,8 +30,9 @@ fn rank(name: &str, candidates: &[Candidate<'_>]) -> Option<Verdict> {
     rank_word(name, candidates, &BTreeMap::new())
 }
 
-/// For every word that ranks on a signal (cheapest, fastest, least_busy, usage), a full tie on the primary
-/// key must resolve to idx-ascending order, identically on every call.
+/// For every word that orders on a signal (cheapest, fastest, least_busy), a full tie on the primary
+/// key must resolve to idx-ascending order, identically on every call. (`usage` has no order to
+/// compute: DES-HOOK-BUFFERS r2 §4.1.)
 #[test]
 fn ranking_is_deterministic_under_full_ties_across_all_signal_words() {
     let cands = [
@@ -42,7 +43,7 @@ fn ranking_is_deterministic_under_full_ties_across_all_signal_words() {
     ];
     let expected = Verdict::Prefer(vec![0, 1, 2, 3]);
 
-    for name in ["cheapest", "fastest", "least_busy", "usage"] {
+    for name in ["cheapest", "fastest", "least_busy"] {
         let decision =
             rank(name, &cands).unwrap_or_else(|| panic!("{name} must be a known strategy"));
         assert_eq!(
