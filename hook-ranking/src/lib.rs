@@ -77,7 +77,7 @@ impl Hook for Ranking {
         if point == hook::POINT_ROUTE {
             rank::answer(view.get(), &self.expected_units, out)
         } else {
-            rank::write(out, &rank::Verdict::Abstain).map_err(Fail::from)
+            rank::write_abstain(out).map_err(Fail::from)
         }
     }
 }
