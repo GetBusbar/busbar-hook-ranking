@@ -42,11 +42,12 @@ pub(crate) enum Verdict {
     Prefer(Vec<usize>),
 }
 
-impl From<Order> for Verdict {
-    fn from(order: Order) -> Self {
-        match order.sorted() {
+impl Verdict {
+    /// The answer `order` gives over `candidates`, read back as [`write_order`] writes it.
+    fn of(order: &Order, candidates: &[Candidate<'_>]) -> Self {
+        match order.indices(candidates.iter()) {
             None => Self::Abstain,
-            Some(sorted) => Self::Prefer(sorted.iter().map(|&(_, idx)| idx).collect()),
+            Some(indices) => Self::Prefer(indices.collect()),
         }
     }
 }
@@ -57,16 +58,17 @@ pub(crate) fn rank_word(
     candidates: &[Candidate<'_>],
     expected_units: &BTreeMap<String, f64>,
 ) -> Option<Verdict> {
-    order_word(word, candidates.iter(), expected_units).map(Verdict::from)
+    let order = order_word(word, candidates.iter(), expected_units)?;
+    Some(Verdict::of(&order, candidates))
 }
 
 /// [`order_by`] over stated candidates.
 pub(crate) fn rank_by(
     candidates: &[Candidate<'_>],
-    descending: bool,
     key: impl Fn(&Candidate<'_>) -> Option<f64>,
 ) -> Verdict {
-    order_by(candidates.iter(), descending, |c: &&Candidate<'_>| key(c)).into()
+    let order = order_by(candidates.iter(), |c: &&Candidate<'_>| key(c));
+    Verdict::of(&order, candidates)
 }
 
 /// [`write_abstain`] or [`write_prefer`] for a stated answer.

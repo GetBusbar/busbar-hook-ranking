@@ -500,7 +500,7 @@ fn rank_by_evaluates_each_candidate_key_exactly_once() {
         .map(|i| cand(i, None, (i == 4).then_some(1.0), 0, None))
         .collect();
     let calls = std::cell::Cell::new(0_usize);
-    let verdict = rank_by(&pool, false, |c| {
+    let verdict = rank_by(&pool, |c| {
         calls.set(calls.get() + 1);
         c.latency_ms
     });
@@ -509,7 +509,7 @@ fn rank_by_evaluates_each_candidate_key_exactly_once() {
 
     let calls = std::cell::Cell::new(0_usize);
     let none: Vec<_> = (0..3).map(|i| cand(i, None, None, 0, None)).collect();
-    let verdict = rank_by(&none, false, |c| {
+    let verdict = rank_by(&none, |c| {
         calls.set(calls.get() + 1);
         c.latency_ms
     });
@@ -606,22 +606,17 @@ fn the_folded_sort_key_reproduces_the_original_comparator() {
                     (idx, key)
                 })
                 .collect();
-            for descending in [false, true] {
-                let pool: Vec<_> = items
-                    .iter()
-                    .map(|&(idx, k)| cand_rate(idx, None, k, 1, None, k))
-                    .collect();
-                let got = rank_by(&pool, descending, |c| c.latency_ms);
-                let expected = if items.iter().all(|(_, k)| k.is_none()) {
-                    Verdict::Abstain
-                } else {
-                    Verdict::Prefer(oracle_order(&items, descending))
-                };
-                assert_eq!(
-                    got, expected,
-                    "n {n} round {round} descending {descending}: {items:?}"
-                );
-            }
+            let pool: Vec<_> = items
+                .iter()
+                .map(|&(idx, k)| cand_rate(idx, None, k, 1, None, k))
+                .collect();
+            let got = rank_by(&pool, |c| c.latency_ms);
+            let expected = if items.iter().all(|(_, k)| k.is_none()) {
+                Verdict::Abstain
+            } else {
+                Verdict::Prefer(oracle_order(&items, false))
+            };
+            assert_eq!(got, expected, "n {n} round {round}: {items:?}");
         }
     }
 }
