@@ -450,7 +450,6 @@ fn infinite_latency_is_ordered_and_nonfinite_costs_are_unknown() {
 }
 
 #[test]
-#[test]
 fn missing_recipes_never_use_scalar_costs_or_ignore_overrides() {
     let mut cands = [
         cand(0, Some(1.0), None, 1, None),
