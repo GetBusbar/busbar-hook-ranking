@@ -24,7 +24,7 @@ use busbar_plugin_abi::hook::{
     tag, CandidateRec, CostTermRec, Verdict as VerdictRec, COST_UNPRICED, C_HAS_LATENCY,
     C_HAS_RATE_HEADROOM, S_ROUTING_POLICY, VERB_ABSTAIN, VERB_PREFER,
 };
-use busbar_plugin_abi::records::{tag as generic, FactTextRec, Full, RecErr, Records, Writer};
+use busbar_plugin_abi::records::{tag as generic, FactTextRec, Full, Rec, RecErr, Records, Writer};
 
 /// The strategy words this plugin claims (its `D_WORD` items), in the order the indices below name.
 pub(crate) const WORDS: [&str; 4] = ["cheapest", "fastest", "least_busy", "usage"];
@@ -50,23 +50,16 @@ pub(crate) struct Term<'a> {
     pub(crate) expected_units: f64,
 }
 
-/// One routing candidate, decoded from its `CANDIDATE` record: only what a ranking reads.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Candidate<'a> {
-    pub(crate) idx: usize,
+/// What a ranking reads of one routing candidate.
+pub(crate) trait Signals {
+    fn idx(&self) -> usize;
     /// Measured rolling-EWMA latency; `None` = no sample (`C_HAS_LATENCY` clear).
-    pub(crate) latency_ms: Option<f64>,
+    fn latency_ms(&self) -> Option<f64>;
     /// Fraction of the governance rate budget still available, `[0, 1]`; `None` = no rate limit in play.
-    pub(crate) rate_headroom: Option<f64>,
-    pub(crate) available_concurrency: usize,
-    pub(crate) terms: Vec<Term<'a>>,
-}
-
-/// The answer: no opinion (the default SWRR), or an order of candidate indices, best first.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Verdict {
-    Abstain,
-    Prefer(Vec<usize>),
+    fn rate_headroom(&self) -> Option<f64>;
+    fn available_concurrency(&self) -> usize;
+    /// The estimated routing cost under the live `expected_units` ([`estimated_cost`]).
+    fn cost(&self, expected_units: &BTreeMap<String, f64>) -> Option<f64>;
 }
 
 /// The sort key of an absent signal: after every number and every `NaN`.
@@ -103,13 +96,46 @@ fn f64_key(key: Option<f64>, descending: bool) -> u64 {
     }
 }
 
-/// How many candidates are ordered in a stack buffer; a larger pool sorts in the heap buffer the verdict then
-/// reuses.
+/// How many candidates are ordered in a stack buffer; a larger pool is ordered in one heap buffer.
 const INLINE_RANK: usize = 16;
 
-/// The candidate order of `keyed` (`(key, idx)`, `len` items), smallest key first, ties by idx. One
-/// allocation either way: the verdict's own `Vec`.
-fn ordered(keyed: impl Iterator<Item = (u64, usize)>, len: usize) -> Verdict {
+/// A ranking's answer: no opinion (the default SWRR), or the `(key, idx)` pairs in order, best first: up
+/// to [`INLINE_RANK`] of them on the stack, more in the one key buffer.
+pub(crate) struct Order {
+    /// `false`: no opinion.
+    prefer: bool,
+    inline: [(u64, usize); INLINE_RANK],
+    inline_len: usize,
+    /// Empty unless more than [`INLINE_RANK`] candidates were ordered.
+    heap: Vec<(u64, usize)>,
+}
+
+impl Order {
+    /// No opinion.
+    pub(crate) const fn abstain() -> Self {
+        Self {
+            prefer: false,
+            inline: [(0, 0); INLINE_RANK],
+            inline_len: 0,
+            heap: Vec::new(),
+        }
+    }
+
+    /// The ordered pairs; `None` for no opinion.
+    pub(crate) fn sorted(&self) -> Option<&[(u64, usize)]> {
+        if !self.prefer {
+            None
+        } else if self.heap.is_empty() {
+            Some(&self.inline[..self.inline_len])
+        } else {
+            Some(&self.heap)
+        }
+    }
+}
+
+/// The candidate order of `keyed` (`(key, idx)`, `len` items), smallest key first, ties by idx. Up to
+/// [`INLINE_RANK`] items on the stack; above it one allocation, the key buffer itself.
+fn ordered(keyed: impl Iterator<Item = (u64, usize)>, len: usize) -> Order {
     if len <= INLINE_RANK {
         let mut buf = [(0_u64, 0_usize); INLINE_RANK];
         let mut n = 0;
@@ -117,65 +143,79 @@ fn ordered(keyed: impl Iterator<Item = (u64, usize)>, len: usize) -> Verdict {
             *slot = item;
             n += 1;
         }
-        let buf = &mut buf[..n];
-        buf.sort();
-        Verdict::Prefer(buf.iter().map(|&(_, idx)| idx).collect())
+        buf[..n].sort();
+        Order {
+            prefer: true,
+            inline: buf,
+            inline_len: n,
+            heap: Vec::new(),
+        }
     } else {
         let mut buf: Vec<(u64, usize)> = Vec::with_capacity(len);
         buf.extend(keyed);
         buf.sort();
-        // Collected in place: the verdict reuses this allocation.
-        Verdict::Prefer(buf.into_iter().map(|(_, idx)| idx).collect())
+        Order {
+            prefer: true,
+            heap: buf,
+            ..Order::abstain()
+        }
     }
 }
 
-/// Rank candidates by a key: smallest key first, or with `descending` the LARGEST signal first.
-fn rank_by(
-    candidates: &[Candidate<'_>],
+/// Order candidates by a key: smallest key first, or with `descending` the LARGEST signal first.
+pub(crate) fn order_by<C, I>(
+    candidates: I,
     descending: bool,
-    key: impl Fn(&Candidate<'_>) -> Option<f64>,
-) -> Verdict {
+    key: impl Fn(&C) -> Option<f64>,
+) -> Order
+where
+    C: Signals,
+    I: Iterator<Item = C> + ExactSizeIterator + Clone,
+{
+    let len = candidates.len();
     // Keep an all-absent pool allocation-free; only materialize keys when ranking. Each key is evaluated
     // once: the leading absent keys found by the scan are not recomputed.
-    let mut keys = candidates.iter().map(|c| (c.idx, key(c)));
+    let mut keys = candidates.clone().map(|c| (c.idx(), key(&c)));
     let Some((leading, (first_idx, first))) =
         keys.by_ref().enumerate().find(|(_, (_, k))| k.is_some())
     else {
-        return Verdict::Abstain;
+        return Order::abstain();
     };
-    let keyed = candidates[..leading]
-        .iter()
-        .map(|c| (KEY_ABSENT, c.idx))
+    let keyed = candidates
+        .take(leading)
+        .map(|c| (KEY_ABSENT, c.idx()))
         .chain(std::iter::once((f64_key(first, descending), first_idx)))
         .chain(keys.map(|(idx, k)| (f64_key(k, descending), idx)));
-    ordered(keyed, candidates.len())
+    ordered(keyed, len)
 }
 
 /// `least_busy`: the most `available_concurrency` first, ties by idx. The signal is always present, so only
 /// an empty pool abstains.
-fn rank_least_busy(candidates: &[Candidate<'_>]) -> Verdict {
-    if candidates.is_empty() {
-        return Verdict::Abstain;
+fn order_least_busy<C, I>(candidates: I) -> Order
+where
+    C: Signals,
+    I: Iterator<Item = C> + ExactSizeIterator,
+{
+    let len = candidates.len();
+    if len == 0 {
+        return Order::abstain();
     }
     // `usize` to `u64` is lossless on every supported target; `!` reverses the order.
-    let keyed = candidates
-        .iter()
-        .map(|c| (!(c.available_concurrency as u64), c.idx));
-    ordered(keyed, candidates.len())
+    let keyed = candidates.map(|c| (!(c.available_concurrency() as u64), c.idx()));
+    ordered(keyed, len)
 }
 
-/// Estimated routing cost from the plane's recipe. Unknown or malformed data never becomes a zero price,
-/// including when an override selects zero units. This is a routing estimate only; it never changes the card
-/// or billing.
-fn estimated_cost(
-    candidate: &Candidate<'_>,
+/// Estimated routing cost from the plane's recipe `terms`. Unknown or malformed data never becomes a zero
+/// price, including when an override selects zero units, and a candidate with no term has no estimate. This
+/// is a routing estimate only; it never changes the card or billing.
+pub(crate) fn estimated_cost<'t>(
+    terms: impl Iterator<Item = Term<'t>>,
     expected_units: &BTreeMap<String, f64>,
 ) -> Option<f64> {
-    if candidate.terms.is_empty() {
-        return None;
-    }
     let mut total = 0.0;
-    for term in &candidate.terms {
+    let mut any = false;
+    for term in terms {
+        any = true;
         let rate = term.price_per_unit.filter(|p| p.is_finite() && *p >= 0.0)?;
         let units = expected_units
             .get(term.class)
@@ -187,27 +227,25 @@ fn estimated_cost(
         }
         total = next;
     }
-    Some(total)
+    any.then_some(total)
 }
 
-/// Rank by the strategy [`WORDS`]`[index]`.
+/// Order by the strategy [`WORDS`]`[index]`.
 #[inline]
-pub(crate) fn rank_index(
-    index: usize,
-    candidates: &[Candidate<'_>],
-    expected_units: &BTreeMap<String, f64>,
-) -> Verdict {
+fn order_index<C, I>(index: usize, candidates: I, expected_units: &BTreeMap<String, f64>) -> Order
+where
+    C: Signals,
+    I: Iterator<Item = C> + ExactSizeIterator + Clone,
+{
     match index {
-        STRATEGY_CHEAPEST => rank_by(candidates, false, |candidate| {
-            estimated_cost(candidate, expected_units)
-        }),
-        STRATEGY_FASTEST => rank_by(candidates, false, |c| c.latency_ms),
-        STRATEGY_LEAST_BUSY => rank_least_busy(candidates),
-        _ => rank_by(candidates, true, |c| c.rate_headroom),
+        STRATEGY_CHEAPEST => order_by(candidates, false, |c| c.cost(expected_units)),
+        STRATEGY_FASTEST => order_by(candidates, false, |c| c.latency_ms()),
+        STRATEGY_LEAST_BUSY => order_least_busy(candidates),
+        _ => order_by(candidates, true, |c| c.rate_headroom()),
     }
 }
 
-/// Rank `candidates` by the strategy `name`, one of [`WORDS`]; `None` for a word this plugin does not claim
+/// Order `candidates` by the strategy `name`, one of [`WORDS`]; `None` for a word this plugin does not claim
 /// (the answer is then `Abstain`, no opinion, the default SWRR).
 ///
 /// * `cheapest`: lowest estimated total cost from the plane's declared recipe and card-priced candidate
@@ -220,30 +258,131 @@ pub(crate) fn rank_index(
 /// * `usage`: most `rate_headroom` (the largest fraction of the governance rate budget still available this
 ///   window); a member with no headroom signal is demoted, and every member lacking it Abstains (no rate limit
 ///   in play).
-pub(crate) fn rank_word(
+pub(crate) fn order_word<C, I>(
     word: &str,
-    candidates: &[Candidate<'_>],
+    candidates: I,
     expected_units: &BTreeMap<String, f64>,
-) -> Option<Verdict> {
+) -> Option<Order>
+where
+    C: Signals,
+    I: Iterator<Item = C> + ExactSizeIterator + Clone,
+{
     let index = WORDS.iter().position(|w| *w == word)?;
-    Some(rank_index(index, candidates, expected_units))
-}
-
-/// A view decoded for ranking: the strategy word core resolved the pool to, and the candidates, in view order.
-pub(crate) struct Decoded<'a> {
-    pub(crate) word: Option<&'a str>,
-    pub(crate) candidates: Vec<Candidate<'a>>,
+    Some(order_index(index, candidates, expected_units))
 }
 
 /// Parts per million to a fraction.
 const PPM: f64 = 1_000_000.0;
 
-/// Decodes the records of a POINT_ROUTE view: `FACT_TEXT(S_ROUTING_POLICY)` and every `CANDIDATE` (with its
-/// nested `C_COST_TERM` tail). Every other record (facts, budgets, the optional parts) is not this hook's to
-/// read and is skipped. A malformed frame is the error.
-pub(crate) fn decode(view: &[u8]) -> Result<Decoded<'_>, RecErr> {
+/// One `CANDIDATE` record of a view, borrowed: its scalars, and its nested tail for the cost terms.
+#[derive(Clone, Copy)]
+pub(crate) struct ViewCandidate<'a> {
+    idx: usize,
+    latency_ms: Option<f64>,
+    rate_headroom: Option<f64>,
+    available_concurrency: usize,
+    tail: &'a [u8],
+}
+
+impl Signals for ViewCandidate<'_> {
+    fn idx(&self) -> usize {
+        self.idx
+    }
+    fn latency_ms(&self) -> Option<f64> {
+        self.latency_ms
+    }
+    fn rate_headroom(&self) -> Option<f64> {
+        self.rate_headroom
+    }
+    fn available_concurrency(&self) -> usize {
+        self.available_concurrency
+    }
+    fn cost(&self, expected_units: &BTreeMap<String, f64>) -> Option<f64> {
+        // The tail was validated with the view ([`validate`]): every term reads.
+        estimated_cost(terms(self.tail).map_while(Result::ok), expected_units)
+    }
+}
+
+/// The `C_COST_TERM` records of a candidate's nested tail, in order; every other nested record is skipped.
+fn terms(tail: &[u8]) -> impl Iterator<Item = Result<Term<'_>, RecErr>> + '_ {
+    Records::new(tail).filter_map(|part| match part {
+        Err(e) => Some(Err(e)),
+        Ok(part) if part.tag != tag::C_COST_TERM => None,
+        Ok(part) => Some(term(part)),
+    })
+}
+
+fn term(part: Rec<'_>) -> Result<Term<'_>, RecErr> {
+    let (t, class) = part.pod_tail::<CostTermRec>()?;
+    let class = core::str::from_utf8(class).map_err(|_| RecErr::Utf8)?;
+    let priced = t.flags & COST_UNPRICED == 0;
+    Ok(Term {
+        class,
+        price_per_unit: priced.then_some(t.price_per_unit),
+        expected_units: t.expected_units,
+    })
+}
+
+/// The candidate a `CANDIDATE` record states.
+fn candidate(rec: Rec<'_>) -> Result<ViewCandidate<'_>, RecErr> {
+    let (c, tail) = rec.pod_tail::<CandidateRec>()?;
+    Ok(ViewCandidate {
+        idx: usize::try_from(c.index).map_err(|_| RecErr::Size)?,
+        latency_ms: (c.flags & C_HAS_LATENCY != 0).then_some(c.latency_ms as f64),
+        rate_headroom: (c.flags & C_HAS_RATE_HEADROOM != 0)
+            .then(|| f64::from(c.rate_headroom_ppm) / PPM),
+        available_concurrency: usize::try_from(c.available_concurrency)
+            .map_err(|_| RecErr::Size)?,
+        tail,
+    })
+}
+
+/// The candidates of a validated view, in view order, read from the view on each pass.
+#[derive(Clone)]
+pub(crate) struct ViewCandidates<'a> {
+    records: Records<'a>,
+    left: usize,
+}
+
+impl<'a> Iterator for ViewCandidates<'a> {
+    type Item = ViewCandidate<'a>;
+    fn next(&mut self) -> Option<ViewCandidate<'a>> {
+        if self.left == 0 {
+            return None;
+        }
+        // The view was validated ([`validate`]): every record frames and every CANDIDATE reads.
+        while let Some(Ok(rec)) = self.records.next() {
+            if rec.tag == tag::CANDIDATE {
+                if let Ok(c) = candidate(rec) {
+                    self.left -= 1;
+                    return Some(c);
+                }
+                break;
+            }
+        }
+        self.left = 0;
+        None
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+impl ExactSizeIterator for ViewCandidates<'_> {}
+
+/// A view validated for ranking: the strategy word core resolved the pool to, and the candidates.
+pub(crate) struct Validated<'a> {
+    pub(crate) word: Option<&'a str>,
+    pub(crate) candidates: ViewCandidates<'a>,
+}
+
+/// Validates the records of a POINT_ROUTE view: `FACT_TEXT(S_ROUTING_POLICY)` and every `CANDIDATE` (with
+/// its nested `C_COST_TERM` tail), whichever strategy will read them. Every other record (facts, budgets,
+/// the optional parts) is not this hook's to read and is skipped. A malformed frame is the error. Nothing is
+/// copied: the candidates are read from the view again when ranked.
+pub(crate) fn validate(view: &[u8]) -> Result<Validated<'_>, RecErr> {
     let mut word = None;
-    let mut candidates = Vec::new();
+    let mut count = 0;
     for rec in Records::new(view) {
         let rec = rec?;
         match rec.tag {
@@ -254,71 +393,70 @@ pub(crate) fn decode(view: &[u8]) -> Result<Decoded<'_>, RecErr> {
                 }
             }
             tag::CANDIDATE => {
-                let (c, tail) = rec.pod_tail::<CandidateRec>()?;
-                let mut terms = Vec::new();
-                for part in Records::new(tail) {
-                    let part = part?;
-                    if part.tag != tag::C_COST_TERM {
-                        continue;
-                    }
-                    let (t, class) = part.pod_tail::<CostTermRec>()?;
-                    let class = core::str::from_utf8(class).map_err(|_| RecErr::Utf8)?;
-                    let priced = t.flags & COST_UNPRICED == 0;
-                    terms.push(Term {
-                        class,
-                        price_per_unit: priced.then_some(t.price_per_unit),
-                        expected_units: t.expected_units,
-                    });
+                let (_, tail) = rec.pod_tail::<CandidateRec>()?;
+                for t in terms(tail) {
+                    t?;
                 }
-                candidates.push(Candidate {
-                    idx: usize::try_from(c.index).map_err(|_| RecErr::Size)?,
-                    latency_ms: (c.flags & C_HAS_LATENCY != 0).then_some(c.latency_ms as f64),
-                    rate_headroom: (c.flags & C_HAS_RATE_HEADROOM != 0)
-                        .then(|| f64::from(c.rate_headroom_ppm) / PPM),
-                    available_concurrency: usize::try_from(c.available_concurrency)
-                        .map_err(|_| RecErr::Size)?,
-                    terms,
-                });
+                candidate(rec)?;
+                count += 1;
             }
             _ => {}
         }
     }
-    Ok(Decoded { word, candidates })
+    Ok(Validated {
+        word,
+        candidates: ViewCandidates {
+            records: Records::new(view),
+            left: count,
+        },
+    })
 }
 
-/// Writes a verdict: `VERDICT`, then for `Prefer` one `ORDER` record of u32 little-endian indices.
-pub(crate) fn write(w: &mut impl Writer, verdict: &Verdict) -> Result<(), Full> {
-    match verdict {
-        Verdict::Abstain => w.put_pod(
-            tag::VERDICT,
-            &VerdictRec {
-                verb: VERB_ABSTAIN,
-                reject_status: 0,
-            },
-        ),
-        Verdict::Prefer(order) => {
-            for idx in order {
-                // An index came from a `u32` on the wire; one that does not fit is a bug, never truncated.
-                u32::try_from(*idx).map_err(|_| Full)?;
-            }
-            w.put_pod(
-                tag::VERDICT,
-                &VerdictRec {
-                    verb: VERB_PREFER,
-                    reject_status: 0,
-                },
-            )?;
-            w.put_u32s(tag::ORDER, |words| {
-                for idx in order {
-                    words.push(u32::try_from(*idx).map_err(|_| Full)?)?;
-                }
-                Ok(())
-            })
+/// Writes `Abstain`: one `VERDICT`.
+pub(crate) fn write_abstain(w: &mut impl Writer) -> Result<(), Full> {
+    w.put_pod(
+        tag::VERDICT,
+        &VerdictRec {
+            verb: VERB_ABSTAIN,
+            reject_status: 0,
+        },
+    )
+}
+
+/// Writes a preference: `VERDICT`, then one `ORDER` record of u32 little-endian indices. Nothing is written
+/// when an index does not fit a u32.
+pub(crate) fn write_prefer(
+    w: &mut impl Writer,
+    order: impl Iterator<Item = usize> + Clone,
+) -> Result<(), Full> {
+    for idx in order.clone() {
+        // An index came from a `u32` on the wire; one that does not fit is a bug, never truncated.
+        u32::try_from(idx).map_err(|_| Full)?;
+    }
+    w.put_pod(
+        tag::VERDICT,
+        &VerdictRec {
+            verb: VERB_PREFER,
+            reject_status: 0,
+        },
+    )?;
+    w.put_u32s(tag::ORDER, |words| {
+        for idx in order {
+            words.push(u32::try_from(idx).map_err(|_| Full)?)?;
         }
+        Ok(())
+    })
+}
+
+/// Writes an [`Order`].
+pub(crate) fn write_order(w: &mut impl Writer, order: &Order) -> Result<(), Full> {
+    match order.sorted() {
+        None => write_abstain(w),
+        Some(sorted) => write_prefer(w, sorted.iter().map(|&(_, idx)| idx)),
     }
 }
 
-/// One POINT_ROUTE decision over `view`: decode, rank by the view's strategy word under the live
+/// One POINT_ROUTE decision over `view`: validate, order by the view's strategy word under the live
 /// `expected_units`, write the verdict. A view with no word, or a word this plugin does not claim, is an
 /// `Abstain` (no opinion), never an error.
 pub(crate) fn answer(
@@ -326,14 +464,20 @@ pub(crate) fn answer(
     expected_units: &BTreeMap<String, f64>,
     w: &mut impl Writer,
 ) -> Result<(), busbar_plugin_abi::fail::Fail> {
-    let decoded = decode(view)?;
-    let verdict = decoded
+    let view = validate(view)?;
+    let order = view
         .word
-        .and_then(|word| rank_word(word, &decoded.candidates, expected_units))
-        .unwrap_or(Verdict::Abstain);
-    write(w, &verdict)?;
+        .and_then(|word| order_word(word, view.candidates, expected_units))
+        .unwrap_or_else(Order::abstain);
+    write_order(w, &order)?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "tests/support.rs"]
+mod support;
+#[cfg(test)]
+use support::{rank_by, rank_word, write, Candidate, Verdict};
 
 #[cfg(test)]
 #[path = "tests/rank_tests.rs"]
