@@ -272,7 +272,7 @@ pub(crate) fn decode(view: &[u8]) -> Result<Decoded<'_>, RecErr> {
                 }
                 candidates.push(Candidate {
                     idx: usize::try_from(c.index).map_err(|_| RecErr::Size)?,
-                    latency_ms: (c.flags & C_HAS_LATENCY != 0).then(|| c.latency_ms as f64),
+                    latency_ms: (c.flags & C_HAS_LATENCY != 0).then_some(c.latency_ms as f64),
                     rate_headroom: (c.flags & C_HAS_RATE_HEADROOM != 0)
                         .then(|| f64::from(c.rate_headroom_ppm) / PPM),
                     available_concurrency: usize::try_from(c.available_concurrency)
