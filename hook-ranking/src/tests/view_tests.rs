@@ -110,6 +110,43 @@ fn plane_defaults() -> BTreeMap<String, f64> {
     BTreeMap::new()
 }
 
+#[test]
+fn preference_encodes_boundary_indices_without_padding_in_the_order_body() {
+    for indices in [
+        vec![],
+        vec![u32::MAX as usize],
+        vec![0, u32::MAX as usize, 1],
+    ] {
+        let mut out = Reply::new();
+        write(&mut out, &Verdict::Prefer(indices.clone())).unwrap();
+        let mut records = Records::new(out.as_bytes());
+        let verdict = records.next().unwrap().unwrap();
+        assert_eq!(verdict.tag, tag::VERDICT);
+        let verdict: busbar_plugin_abi::hook::Verdict = verdict.pod().unwrap();
+        assert_eq!((verdict.verb, verdict.reject_status), (VERB_PREFER, 0));
+        let order = records.next().unwrap().unwrap();
+        assert_eq!(order.tag, tag::ORDER);
+        let expected: Vec<u8> = indices
+            .iter()
+            .flat_map(|i| (*i as u32).to_le_bytes())
+            .collect();
+        assert_eq!(order.body, expected);
+        assert!(records.next().is_none());
+        assert_eq!(out.as_bytes().len() % 8, 0);
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn an_out_of_range_index_is_refused_before_any_verdict_is_written() {
+    let mut out = Reply::new();
+    out.put_text(0x1234, "earlier record").unwrap();
+    let before = out.as_bytes().to_vec();
+    let invalid = (u32::MAX as usize) + 1;
+    assert!(write(&mut out, &Verdict::Prefer(vec![0, invalid])).is_err());
+    assert_eq!(out.as_bytes(), before);
+}
+
 /// Every word ranks the view's candidates through the wire, with `C_HAS_*` bits deciding what is a sample.
 #[test]
 fn every_word_ranks_a_view_through_the_wire() {

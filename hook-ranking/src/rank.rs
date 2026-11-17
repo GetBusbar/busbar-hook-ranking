@@ -297,10 +297,9 @@ pub(crate) fn write(w: &mut impl Writer, verdict: &Verdict) -> Result<(), Full> 
             },
         ),
         Verdict::Prefer(order) => {
-            let mut bytes = Vec::with_capacity(order.len() * 4);
             for idx in order {
                 // An index came from a `u32` on the wire; one that does not fit is a bug, never truncated.
-                bytes.extend_from_slice(&u32::try_from(*idx).map_err(|_| Full)?.to_le_bytes());
+                u32::try_from(*idx).map_err(|_| Full)?;
             }
             w.put_pod(
                 tag::VERDICT,
@@ -309,7 +308,12 @@ pub(crate) fn write(w: &mut impl Writer, verdict: &Verdict) -> Result<(), Full> 
                     reject_status: 0,
                 },
             )?;
-            w.put(tag::ORDER, &bytes)
+            w.put_u32s(tag::ORDER, |words| {
+                for idx in order {
+                    words.push(u32::try_from(*idx).map_err(|_| Full)?)?;
+                }
+                Ok(())
+            })
         }
     }
 }
