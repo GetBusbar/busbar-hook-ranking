@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The RANKING hook: `cheapest` / `fastest` / `least_busy` / `usage`, each a small sync sort over the
-//! candidates a POINT_ROUTE view carries ([`rank`]). A `kind: hook` plugin on the MIN-3 interface
-//! (ABI-MIN3-INTERFACE §8.4): `Hook::on` answers `VERDICT` + `ORDER`, `describe` declares the four strategy
-//! words (`D_WORD`), and the strategy a call ranks by is the view's `FACT_TEXT(S_ROUTING_POLICY)`, never a
-//! setting. `weighted` is NOT a word of this plugin: it is the engine's non-removable inline SWRR floor.
+//! The RANKING hook: `cheapest` / `fastest` / `least_busy` / `usage`, each an order over the candidates a
+//! POINT_ROUTE view carries ([`rank`]). A `kind: hook` plugin on the MIN-3 interface (ABI-MIN3-INTERFACE §8.4):
+//! `Hook::on` answers `VERDICT` + `ORDER`, `describe` declares the four strategy words (`D_WORD`), and the
+//! strategy a call ranks by is the view's `FACT_TEXT(S_ROUTING_POLICY)`, never a setting. `weighted` is NOT a
+//! word of this plugin: it is the engine's non-removable inline SWRR floor.
 //!
 //! The only setting is `expected_units`, an optional map of per-class expected-unit overrides for `cheapest`.
-//! A 1.5.5 bag also carried `policy`; [`migrate`] drops it inside `open`, and `settled` hands the canonical
+//! A 1.5.5 bag also carried `policy`; [`settings`] drops it inside `open`, and `settled` hands the canonical
 //! bag back (IF §7.2). Pushed configuration is core's reconfigure (`check`, then a new `open`): this plugin
 //! has no configure, checkpoint or version-ordering code of its own.
 
@@ -16,7 +16,6 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
 
-mod migrate;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -54,15 +53,11 @@ pub const ERRORS: &[u16] = &[ERROR_SETTINGS_REFUSED];
 /// claim, or an invalid `expected_units` map).
 pub(crate) const ERROR_SETTINGS_REFUSED: u16 = 7150;
 
-/// The alias an operator's 1.5.x `module:` names this plugin by (a `former_names` word), and the prefix of its
-/// settings refusals.
-pub(crate) const ALIAS: &str = "ranking";
-
 /// The settings schema (D_SCHEMA): every shape `check` accepts, the 1.5.5 `policy` key included.
 const SETTINGS_SCHEMA: &str = include_str!("../settings.schema.json");
 
-/// One opened ranking: the live per-class expected-units overrides (empty = plane defaults), and the canonical
-/// bag `settled` returns when the bag `open` read was a 1.5.5 shape.
+/// One opened ranking: the live per-class expected-units overrides (empty = the view's own expected units),
+/// and the canonical bag `settled` returns when the bag `open` read was a 1.5.5 shape.
 #[derive(Debug)]
 pub struct Ranking {
     expected_units: BTreeMap<String, f64>,
@@ -83,13 +78,9 @@ impl Hook for Ranking {
 }
 
 impl Open for Ranking {
-    /// Reads the settings (any shape [`migrate`] supports), converting a 1.5.5 bag on the way. No Need.
+    /// Reads the settings (any shape [`settings`] supports), converting a 1.5.5 bag on the way. No Need.
     async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let loaded = config.with(settings::load)?;
-        Ok(Ranking {
-            expected_units: loaded.expected_units,
-            canonical: loaded.canonical,
-        })
+        config.with(settings::load)
     }
 
     /// The canonical bag, only when `open` converted an older one (current = nothing written).
@@ -102,7 +93,7 @@ impl Open for Ranking {
 
     /// DRY_RUN: the same parse `open` does, no state. This plugin names no endpoint.
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        settings::load(config).map(|_| ())
+        settings::load(config).map(drop)
     }
 
     /// `on` is the one method; the four strategy words are declared for POINT_ROUTE.
@@ -110,18 +101,15 @@ impl Open for Ranking {
         d.methods(hook::M_ON);
         d.schema(SETTINGS_SCHEMA);
         d.errors(ERRORS);
-        d.item(hook::tag::D_POINTS, &points(1 << hook::POINT_ROUTE));
+        let points = hook::Points {
+            mask: 1 << hook::POINT_ROUTE,
+            _r: 0,
+        };
+        d.item_pod_nested(hook::tag::D_POINTS, &points, |_| Ok(()));
         for word in rank::WORDS {
             d.item_text(hook::tag::D_WORD, word);
         }
     }
-}
-
-/// The body of a `D_POINTS` item: `Points { mask, _r: 0 }`, little-endian.
-fn points(mask: u32) -> [u8; 8] {
-    let mut body = [0_u8; 8];
-    body[..4].copy_from_slice(&mask.to_le_bytes());
-    body
 }
 
 busbar_plugin_abi::plugin!(Hook, Ranking, former_names: "ranking");
