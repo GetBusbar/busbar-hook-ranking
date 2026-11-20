@@ -11,7 +11,7 @@
         "least_busy",
         "usage"
       ],
-      "description": "The 1.5.5 strategy setting. It is dropped when the settings load and written back canonical without it: the strategy is the pool's word, carried in the view."
+      "description": "The 1.5.5 strategy setting. It is dropped when the settings load and written back canonical without it: the strategy is the hook binding's word, carried in the view."
     },
     "expected_units": {
       "type": "object",
@@ -24,7 +24,7 @@
         "minimum": 0,
         "maximum": 1.7976931348623157e+308
       },
-      "description": "Per-class finite, non-negative expected-unit overrides for `cheapest`; an empty map uses plane defaults."
+      "description": "Per-class finite, non-negative expected-unit overrides for `cheapest`; an empty map uses the expected units the view carries."
     }
   }
 }

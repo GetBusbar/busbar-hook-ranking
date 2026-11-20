@@ -105,13 +105,7 @@ fn bad_settings_are_refused_in_words_with_the_declared_number() {
 /// The refusal names what is wrong, so an operator can fix it.
 #[test]
 fn the_refusal_text_names_the_field() {
-    let text = |bag: &str| {
-        load(bag.as_bytes())
-            .err()
-            .expect("refused")
-            .text()
-            .to_owned()
-    };
+    let text = |bag: &str| load(bag.as_bytes()).expect_err("refused").text().to_owned();
     assert!(text(r#"{"policy":"weighted"}"#).contains("weighted"));
     assert!(text(r#"{"policy":"weighted"}"#).contains("cheapest"));
     assert!(text(r#"{"expected_units":{"input":-1}}"#).contains("expected_units['input']"));
