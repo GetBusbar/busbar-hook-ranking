@@ -122,3 +122,18 @@ fn the_declared_error_numbers_are_ascending_and_cover_the_refusals() {
     assert!(ERRORS.contains(&ERROR_SETTINGS_REFUSED));
     assert_eq!(ERRORS, &[7150]);
 }
+
+/// A malformed bag is refused in the parser's words on one line: no ` at line L column C` and no fragment of
+/// the operator's bag.
+#[test]
+fn a_malformed_bag_is_refused_in_one_line_without_the_fragment() {
+    for bag in [
+        r#"{"policy":"cheapest"x"#,
+        "{\n\"policy\":\n\"cheapest\"x\n}",
+    ] {
+        let text = load(bag.as_bytes()).expect_err("refused").text().to_owned();
+        assert!(!text.contains('\n'), "{text:?}");
+        assert!(!text.contains(" at line "), "{text:?}");
+        assert!(!text.contains("cheapest"), "{text:?}");
+    }
+}
