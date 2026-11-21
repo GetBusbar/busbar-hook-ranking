@@ -66,8 +66,8 @@ fn read(bytes: &[u8]) -> Result<Ranking, String> {
             ))
         }
     };
-    let bag: Bag =
-        sonic_rs::from_slice(bytes).map_err(|e| format!("the settings are not valid: {e}"))?;
+    let bag: Bag = sonic_rs::from_slice(bytes)
+        .map_err(|e| format!("the settings are not valid: {}", words(&e)))?;
     if let Some(word) = bag.policy.as_deref().filter(|word| !WORDS.contains(word)) {
         return Err(format!(
             "no strategy '{}' (one of {WORDS:?})",
@@ -98,4 +98,21 @@ fn read(bytes: &[u8]) -> Result<Ranking, String> {
         expected_units: bag.expected_units.unwrap_or_default(),
         canonical,
     })
+}
+
+/// sonic-rs's words for `e`, without the ` at line L column C` and input fragment it appends: the fragment
+/// would echo the operator's bag, and a refusal is one line.
+fn words(e: &sonic_rs::Error) -> String {
+    let text = e.to_string();
+    if e.line() == 0 {
+        return text;
+    }
+    let position = format!(" at line {} column {}", e.line(), e.column());
+    text.match_indices(&position)
+        .map(|(at, _)| at)
+        .find(|&at| {
+            let rest = &text[at + position.len()..];
+            rest.is_empty() || rest.starts_with("\n\n\t")
+        })
+        .map_or_else(|| text.clone(), |at| text[..at].to_owned())
 }
