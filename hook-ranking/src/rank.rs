@@ -42,24 +42,40 @@ const ABSENT: u64 = u64::MAX;
 /// How many candidates are kept in order on the stack; a larger pool takes one heap buffer.
 const INLINE: usize = 16;
 
+/// Four-byte alignment keeps each entry at 12 bytes when a middle insertion shifts its neighbors.
+/// Read both fields by value so the key can be loaded from its actual alignment.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct Entry {
+    key: u64,
+    index: u32,
+}
+
+impl Entry {
+    fn pair(self) -> (u64, u32) {
+        (self.key, self.index)
+    }
+}
+
 /// Signal rankings keep their `(key, index)` pairs in order as they arrive. For `usage`, the same inline
 /// storage caches the first candidates' headroom presence and index in view order.
 struct Order {
-    inline: [(u64, u32); INLINE],
+    inline: [Entry; INLINE],
     len: usize,
     /// Empty until a pool outgrows `inline`; then every pair, in one allocation sized for the whole pool.
-    heap: VecDeque<(u64, u32)>,
+    heap: VecDeque<Entry>,
 }
 
 impl Order {
-    /// Puts `pair` in its place. `rest` is the view after this candidate: a pool that outgrows the stack
+    /// Puts `entry` in its place. `rest` is the view after this candidate: a pool that outgrows the stack
     /// counts its remaining candidates from it, once.
-    fn place(&mut self, pair: (u64, u32), rest: Records<'_>) {
+    fn place(&mut self, entry: Entry, rest: Records<'_>) {
+        let pair = entry.pair();
         if self.heap.is_empty() {
             if self.len < INLINE {
-                let at = self.inline[..self.len].partition_point(|placed| *placed < pair);
+                let at = self.inline[..self.len].partition_point(|placed| placed.pair() < pair);
                 self.inline.copy_within(at..self.len, at + 1);
-                self.inline[at] = pair;
+                self.inline[at] = entry;
                 self.len += 1;
                 return;
             }
@@ -69,13 +85,13 @@ impl Order {
             self.heap.reserve_exact(INLINE + 1 + more);
             self.heap.extend(self.inline.iter().copied());
         }
-        if self.heap.back().is_some_and(|&last| last <= pair) {
-            self.heap.push_back(pair);
-        } else if self.heap.front().is_some_and(|&first| pair <= first) {
-            self.heap.push_front(pair);
+        if self.heap.back().is_some_and(|last| last.pair() <= pair) {
+            self.heap.push_back(entry);
+        } else if self.heap.front().is_some_and(|first| pair <= first.pair()) {
+            self.heap.push_front(entry);
         } else {
-            let at = self.heap.partition_point(|placed| *placed < pair);
-            self.heap.insert(at, pair);
+            let at = self.heap.partition_point(|placed| placed.pair() < pair);
+            self.heap.insert(at, entry);
         }
     }
 
@@ -85,7 +101,7 @@ impl Order {
         self.inline[..inline_len]
             .iter()
             .chain(&self.heap)
-            .map(|&(_, index)| index)
+            .map(|entry| entry.index)
     }
 }
 
@@ -152,7 +168,7 @@ pub(crate) fn answer(
 ) -> Result<(), Fail> {
     let mut strategy = None;
     let mut order = Order {
-        inline: [(0, 0); INLINE],
+        inline: [Entry { key: 0, index: 0 }; INLINE],
         len: 0,
         heap: VecDeque::new(),
     };
@@ -186,7 +202,10 @@ pub(crate) fn answer(
                     Some(USAGE) => {
                         let carries = c.flags & C_HAS_RATE_HEADROOM != 0;
                         if seen <= INLINE {
-                            order.inline[seen - 1] = (u64::from(carries), c.index);
+                            order.inline[seen - 1] = Entry {
+                                key: u64::from(carries),
+                                index: c.index,
+                            };
                             usage_tail = recs;
                         }
                         ranked += usize::from(carries);
@@ -195,7 +214,13 @@ pub(crate) fn answer(
                     _ => continue,
                 };
                 ranked += usize::from(key.is_some());
-                order.place((key.unwrap_or(ABSENT), c.index), recs);
+                order.place(
+                    Entry {
+                        key: key.unwrap_or(ABSENT),
+                        index: c.index,
+                    },
+                    recs,
+                );
             }
             _ => {}
         }
@@ -224,6 +249,7 @@ pub(crate) fn answer(
             order.inline[..seen.min(INLINE)]
                 .iter()
                 .copied()
+                .map(Entry::pair)
                 .chain(tail)
                 .filter_map(move |(flag, index)| (flag == u64::from(carries)).then_some(index))
         };
