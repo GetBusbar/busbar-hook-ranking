@@ -7,8 +7,10 @@
 //! test goes through [`answer`], the one entry the plugin calls.
 
 use super::*;
+use busbar_plugin_abi::fail::refused::R_INVALID;
 use busbar_plugin_abi::hook::{C_HAS_COST, S_GROUP};
 use busbar_plugin_abi::records::Reply;
+use busbar_plugin_abi::types::Status;
 
 /// One candidate as a test states it.
 struct C {
@@ -574,6 +576,9 @@ fn expected_units_overrides_replace_the_plane_units_by_class() {
     let pool = [two_terms(0, 1.0, 5.0), two_terms(1, 2.0, 1.0)];
     let cheapest = view(Some("cheapest"), &pool);
     assert_eq!(answered(&cheapest, &plane_defaults()), Some(vec![0, 1]));
+    // Two output units keep input at ten: 20 against 22. One input unit would give 11 against 4.
+    let two_output_units = BTreeMap::from([("output".to_owned(), 2.0)]);
+    assert_eq!(answered(&cheapest, &two_output_units), Some(vec![0, 1]));
     // Output-heavy traffic: 10 + 5*100 = 510 against 20 + 100 = 120.
     let heavy = BTreeMap::from([("output".to_owned(), 100.0)]);
     assert_eq!(answered(&cheapest, &heavy), Some(vec![1, 0]));
@@ -585,6 +590,34 @@ fn expected_units_overrides_replace_the_plane_units_by_class() {
         answered(&view(Some("least_busy"), &pool), &heavy),
         Some(vec![0, 1])
     );
+}
+
+/// Every term contributes to the estimate, including repeats of the same billed class.
+#[test]
+fn duplicate_cost_terms_each_use_the_class_override() {
+    let pool = [
+        C {
+            terms: vec![("work", Some(2.0), 5.0), ("work", Some(3.0), 4.0)],
+            ..c(0)
+        },
+        C {
+            terms: vec![("other", Some(13.0), 1.0)],
+            ..c(1)
+        },
+    ];
+    let cheapest = view(Some("cheapest"), &pool);
+    // The work terms cost 22 together. Either would cost less than 13 on its own.
+    assert_eq!(answered(&cheapest, &plane_defaults()), Some(vec![1, 0]));
+    // The override lowers the total to 10. Changing either term alone would still cost 16.
+    let overrides = BTreeMap::from([("work".to_owned(), 2.0)]);
+    assert_eq!(answered(&cheapest, &overrides), Some(vec![0, 1]));
+}
+
+fn assert_view_refused(view: &[u8]) {
+    let mut out = Reply::new();
+    let fail = answer(view, &plane_defaults(), &mut out).expect_err("malformed view is refused");
+    assert_eq!((fail.status(), fail.code()), (Status::REFUSED, R_INVALID));
+    assert_eq!(out.len(), 0, "nothing was answered");
 }
 
 /// The facts before the candidates and the records the hook does not read (budgets, the content document) are
@@ -599,9 +632,7 @@ fn foreign_records_are_skipped_and_a_malformed_view_is_refused() {
 
     let bytes = view(Some("fastest"), &pool);
     let cut = &bytes.as_bytes()[..bytes.len() - 3];
-    let mut out = Reply::new();
-    assert!(answer(cut, &plane_defaults(), &mut out).is_err());
-    assert_eq!(out.len(), 0, "nothing was answered");
+    assert_view_refused(cut);
 }
 
 /// Every candidate is validated whichever strategy ranks, and with none: a tail that is not nested records, a
@@ -609,11 +640,6 @@ fn foreign_records_are_skipped_and_a_malformed_view_is_refused() {
 /// written.
 #[test]
 fn a_malformed_candidate_or_word_is_refused_whatever_the_strategy() {
-    let refused = |v: &Reply| {
-        let mut out = Reply::new();
-        assert!(answer(v.as_bytes(), &plane_defaults(), &mut out).is_err());
-        assert_eq!(out.len(), 0, "nothing was answered");
-    };
     let term = CostTermRec {
         price_per_unit: 1.0,
         expected_units: 1.0,
@@ -624,21 +650,21 @@ fn a_malformed_candidate_or_word_is_refused_whatever_the_strategy() {
         // Three bytes are not a record head.
         let mut v = view(word, &[timed(0, Some(1))]);
         v.put_pod_tail(tag::CANDIDATE, &rec(1), &[1, 2, 3]).unwrap();
-        refused(&v);
+        assert_view_refused(v.as_bytes());
 
         let mut tail = Reply::new();
         tail.put(tag::C_COST_TERM, &[0; 8]).unwrap();
         let mut v = view(word, &[timed(0, Some(1))]);
         v.put_pod_tail(tag::CANDIDATE, &rec(1), tail.as_bytes())
             .unwrap();
-        refused(&v);
+        assert_view_refused(v.as_bytes());
 
         let mut tail = Reply::new();
         tail.put_pod_tail(tag::C_COST_TERM, &term, &[0xff]).unwrap();
         let mut v = view(word, &[timed(0, Some(1))]);
         v.put_pod_tail(tag::CANDIDATE, &rec(1), tail.as_bytes())
             .unwrap();
-        refused(&v);
+        assert_view_refused(v.as_bytes());
     }
     let policy = FactTextRec {
         key: S_ROUTING_POLICY,
@@ -647,11 +673,11 @@ fn a_malformed_candidate_or_word_is_refused_whatever_the_strategy() {
     let mut v = Reply::new();
     v.put_pod_tail(FACT_TEXT, &policy, &[0xff]).unwrap();
     put_candidate(&mut v, &timed(0, Some(1)));
-    refused(&v);
+    assert_view_refused(v.as_bytes());
     // After a candidate the word is not read, but it is still validated.
     let mut v = view(Some("fastest"), &[timed(0, Some(1))]);
     v.put_pod_tail(FACT_TEXT, &policy, &[0xff]).unwrap();
-    refused(&v);
+    assert_view_refused(v.as_bytes());
 }
 
 mod allocation {
