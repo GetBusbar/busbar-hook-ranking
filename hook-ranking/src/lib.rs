@@ -2,13 +2,13 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The RANKING hook: `cheapest` / `fastest` / `least_busy` / `usage`, each an order over the candidates a
-//! POINT_ROUTE view carries ([`rank`]). A `kind: hook` plugin on the MIN-3 interface (ABI-MIN3-INTERFACE §8.4):
+//! POINT_ROUTE view carries (`rank`). A `kind: hook` plugin on the MIN-3 interface (ABI-MIN3-INTERFACE §8.4):
 //! `Hook::on` answers `VERDICT` + `ORDER`, `describe` declares the four strategy words (`D_WORD`), and the
 //! strategy a call ranks by is the view's `FACT_TEXT(S_ROUTING_POLICY)`, never a setting. `weighted` is NOT a
 //! word of this plugin: it is the engine's non-removable inline SWRR floor.
 //!
 //! The only setting is `expected_units`, an optional map of per-class expected-unit overrides for `cheapest`.
-//! A 1.5.5 bag also carried `policy`; [`settings`] drops it inside `open`, and `settled` hands the canonical
+//! A 1.5.5 bag also carried `policy`; `settings` drops it inside `open`, and `settled` hands the canonical
 //! bag back (IF §7.2). Pushed configuration is core's reconfigure (`check`, then a new `open`): this plugin
 //! has no configure, checkpoint or version-ordering code of its own.
 
@@ -78,7 +78,7 @@ impl Hook for Ranking {
 }
 
 impl Open for Ranking {
-    /// Reads the settings (any shape [`settings`] supports), converting a 1.5.5 bag on the way. No Need.
+    /// Reads the settings (any shape `settings` supports), converting a 1.5.5 bag on the way. No Need.
     async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         config.with(settings::load)
     }

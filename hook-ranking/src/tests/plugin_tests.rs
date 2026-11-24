@@ -120,6 +120,27 @@ fn the_refusal_text_names_the_field() {
     assert!(text(r#"{"bogus":1}"#).contains("bogus"));
 }
 
+/// The D_SCHEMA's `policy` enum is exactly the words `check` accepts, so the published schema and the
+/// settings parse cannot disagree about a 1.5.5 bag.
+#[test]
+fn the_schema_policy_words_are_the_claimed_words() {
+    #[derive(serde::Deserialize)]
+    struct Schema {
+        properties: Properties,
+    }
+    #[derive(serde::Deserialize)]
+    struct Properties {
+        policy: Policy,
+    }
+    #[derive(serde::Deserialize)]
+    struct Policy {
+        #[serde(rename = "enum")]
+        words: Vec<String>,
+    }
+    let schema: Schema = sonic_rs::from_str(crate::SETTINGS_SCHEMA).expect("the schema is JSON");
+    assert_eq!(schema.properties.policy.words, crate::rank::WORDS);
+}
+
 /// The declared numbers are D_ERRORS' grammar: strictly ascending, in 1..=9999, and include the one the
 /// refusals carry.
 #[test]

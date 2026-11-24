@@ -334,6 +334,28 @@ fn usage_keeps_view_order_with_the_headroom_first() {
         .collect();
     assert_eq!(rank("usage", &pool), Some(want));
     assert_eq!(rank("usage", &[limited(0, None), limited(1, None)]), None);
+    // Past the inline prefix the order is replayed from the view: records that are not candidates, even
+    // ones as long as a candidate head, are skipped there too.
+    let n = INLINE as u32 + 4;
+    let pool: Vec<_> = (0..n)
+        .rev()
+        .map(|i| limited(i, i.is_multiple_of(3).then_some(0)))
+        .collect();
+    let mut v = view(Some("usage"), &pool[..INLINE]);
+    for cand in &pool[INLINE..] {
+        v.put(tag::CONTENT, &[0; 2 * core::mem::size_of::<CandidateRec>()])
+            .unwrap();
+        v.put_text(tag::B_ID, "ignored").unwrap();
+        put_candidate(&mut v, cand);
+    }
+    v.put(tag::CONTENT, &[0; 2 * core::mem::size_of::<CandidateRec>()])
+        .unwrap();
+    let want: Vec<_> = (0..n)
+        .rev()
+        .filter(|i| i.is_multiple_of(3))
+        .chain((0..n).rev().filter(|i| !i.is_multiple_of(3)))
+        .collect();
+    assert_eq!(answered(&v, &plane_defaults()), Some(want));
 }
 
 /// No strategy word, a word this plugin does not claim (`weighted` included) and an empty pool are all
@@ -387,6 +409,20 @@ fn a_word_after_a_candidate_is_not_read() {
         put_candidate(&mut twice, cand);
     }
     assert_eq!(answered(&twice, &plane_defaults()), Some(vec![1, 2, 0]));
+
+    // A word this plugin does not claim, stated last before the candidates, is the strategy: abstain, never
+    // the earlier claimed word.
+    let mut foreign_last = Reply::new();
+    foreign_last
+        .put_fact_text(S_ROUTING_POLICY, "least_busy")
+        .unwrap();
+    foreign_last
+        .put_fact_text(S_ROUTING_POLICY, "weighted")
+        .unwrap();
+    for cand in &pool {
+        put_candidate(&mut foreign_last, cand);
+    }
+    assert_eq!(answered(&foreign_last, &plane_defaults()), None);
 }
 
 /// The order a ranking must give: present keys ascending, then the absent, ties by index.
@@ -557,6 +593,24 @@ fn invalid_prices_and_units_are_unknown_costs() {
         ..c(0)
     };
     assert_eq!(rank("cheapest", &[mixed]), None);
+    // A negative-zero price or unit count is a known zero: it ties with `0.0` by index and stays ahead of
+    // every positive cost (its bits would sort after them if the total kept the sign).
+    let negative_zero_units = C {
+        terms: vec![("work", Some(1.0), -0.0)],
+        ..c(3)
+    };
+    assert_eq!(
+        rank(
+            "cheapest",
+            &[
+                priced(2, Some(1.0)),
+                negative_zero_units,
+                priced(1, Some(-0.0)),
+                priced(0, Some(0.0)),
+            ]
+        ),
+        Some(vec![0, 1, 3, 2])
+    );
 }
 
 /// A candidate with no `C_COST_TERM` has no estimate: the scalar cost field is never a substitute for the
