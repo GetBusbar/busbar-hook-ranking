@@ -17,7 +17,7 @@
 //! `Abstain` (no opinion, the default SWRR), as it is for a view with no word or a word this plugin does not
 //! claim. Nothing here is async or does I/O.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::hook::{
@@ -47,7 +47,7 @@ struct Order {
     inline: [(u64, u32); INLINE],
     len: usize,
     /// Empty until a pool outgrows `inline`; then every pair, in one allocation sized for the whole pool.
-    heap: Vec<(u64, u32)>,
+    heap: VecDeque<(u64, u32)>,
 }
 
 impl Order {
@@ -66,20 +66,25 @@ impl Order {
                 .filter(|rec| matches!(rec, Ok(rec) if rec.tag == tag::CANDIDATE))
                 .count();
             self.heap.reserve_exact(INLINE + 1 + more);
-            self.heap.extend_from_slice(&self.inline);
+            self.heap.extend(self.inline.iter().copied());
         }
-        let at = self.heap.partition_point(|placed| *placed < pair);
-        self.heap.insert(at, pair);
+        if self.heap.back().is_some_and(|&last| last <= pair) {
+            self.heap.push_back(pair);
+        } else if self.heap.front().is_some_and(|&first| pair <= first) {
+            self.heap.push_front(pair);
+        } else {
+            let at = self.heap.partition_point(|placed| *placed < pair);
+            self.heap.insert(at, pair);
+        }
     }
 
     /// The candidate indices, best first.
     fn indices(&self) -> impl Iterator<Item = u32> + '_ {
-        let pairs = if self.heap.is_empty() {
-            &self.inline[..self.len]
-        } else {
-            &self.heap[..]
-        };
-        pairs.iter().map(|&(_, index)| index)
+        let inline_len = if self.heap.is_empty() { self.len } else { 0 };
+        self.inline[..inline_len]
+            .iter()
+            .chain(&self.heap)
+            .map(|&(_, index)| index)
     }
 }
 
@@ -148,7 +153,7 @@ pub(crate) fn answer(
     let mut order = Order {
         inline: [(0, 0); INLINE],
         len: 0,
-        heap: Vec::new(),
+        heap: VecDeque::new(),
     };
     // The candidates read, and how many of them carry the strategy's signal.
     let (mut seen, mut ranked) = (0_usize, 0_usize);

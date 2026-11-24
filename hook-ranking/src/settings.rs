@@ -103,16 +103,17 @@ fn read(bytes: &[u8]) -> Result<Ranking, String> {
 /// sonic-rs's words for `e`, without the ` at line L column C` and input fragment it appends: the fragment
 /// would echo the operator's bag, and a refusal is one line.
 fn words(e: &sonic_rs::Error) -> String {
-    let text = e.to_string();
+    let mut text = e.to_string();
     if e.line() == 0 {
         return text;
     }
     let position = format!(" at line {} column {}", e.line(), e.column());
-    text.match_indices(&position)
-        .map(|(at, _)| at)
-        .find(|&at| {
-            let rest = &text[at + position.len()..];
-            rest.is_empty() || rest.starts_with("\n\n\t")
-        })
-        .map_or_else(|| text.clone(), |at| text[..at].to_owned())
+    let suffix = text.match_indices(&position).map(|(at, _)| at).find(|&at| {
+        let rest = &text[at + position.len()..];
+        rest.is_empty() || rest.starts_with("\n\n\t")
+    });
+    if let Some(at) = suffix {
+        text.truncate(at);
+    }
+    text
 }
