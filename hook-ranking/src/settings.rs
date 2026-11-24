@@ -121,11 +121,11 @@ fn words(e: &sonic_rs::Error) -> String {
     let mut text = e.to_string();
     if e.line() != 0 {
         let position = format!(" at line {} column {}", e.line(), e.column());
-        let at = text.match_indices(&position).find_map(|(at, _)| {
+        let suffix = text.match_indices(&position).map(|(at, _)| at).find(|&at| {
             let rest = &text[at + position.len()..];
-            (rest.is_empty() || rest.starts_with("\n\n\t")).then_some(at)
+            rest.is_empty() || rest.starts_with("\n\n\t")
         });
-        if let Some(at) = at {
+        if let Some(at) = suffix {
             text.truncate(at);
         }
     }
