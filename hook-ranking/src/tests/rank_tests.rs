@@ -319,6 +319,18 @@ fn usage_keeps_view_order_with_the_headroom_first() {
         rank("usage", &[limited(0, Some(0)), limited(1, Some(0))]),
         Some(vec![0, 1])
     );
+    // Both groups cross the inline boundary, with descending indices to distinguish view order.
+    let n = INLINE as u32 + 3;
+    let pool: Vec<_> = (0..n)
+        .rev()
+        .map(|i| limited(i, i.is_multiple_of(2).then_some(0)))
+        .collect();
+    let want: Vec<_> = (0..n)
+        .rev()
+        .filter(|i| i.is_multiple_of(2))
+        .chain((0..n).rev().filter(|i| !i.is_multiple_of(2)))
+        .collect();
+    assert_eq!(rank("usage", &pool), Some(want));
     assert_eq!(rank("usage", &[limited(0, None), limited(1, None)]), None);
 }
 

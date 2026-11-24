@@ -34,6 +34,7 @@ pub(crate) const WORDS: [&str; 4] = ["cheapest", "fastest", "least_busy", "usage
 const CHEAPEST: usize = 0;
 const FASTEST: usize = 1;
 const LEAST_BUSY: usize = 2;
+const USAGE: usize = 3;
 
 /// The key of a candidate without the strategy's signal: after every key a signal makes.
 const ABSENT: u64 = u64::MAX;
@@ -41,8 +42,8 @@ const ABSENT: u64 = u64::MAX;
 /// How many candidates are kept in order on the stack; a larger pool takes one heap buffer.
 const INLINE: usize = 16;
 
-/// The `(key, index)` pairs read so far, smallest first. Each pair is put in its place as it arrives, so the
-/// pairs are in order at every step and nothing is sorted afterwards; equal keys order by index.
+/// Signal rankings keep their `(key, index)` pairs in order as they arrive. For `usage`, the same inline
+/// storage caches the first candidates' headroom presence and index in view order.
 struct Order {
     inline: [(u64, u32); INLINE],
     len: usize,
@@ -158,6 +159,7 @@ pub(crate) fn answer(
     // The candidates read, and how many of them carry the strategy's signal.
     let (mut seen, mut ranked) = (0_usize, 0_usize);
     let mut recs = Records::new(view);
+    let mut usage_tail = Records::new(&[]);
     while let Some(rec) = recs.next() {
         let rec = rec?;
         match rec.tag {
@@ -181,12 +183,16 @@ pub(crate) fn answer(
                     }
                     // `!` puts the most free concurrency first.
                     Some(LEAST_BUSY) => Some(u64::from(!c.available_concurrency)),
-                    // `usage` keeps no pairs: its order is read from the view below.
-                    Some(_) => {
-                        ranked += usize::from(c.flags & C_HAS_RATE_HEADROOM != 0);
+                    Some(USAGE) => {
+                        let carries = c.flags & C_HAS_RATE_HEADROOM != 0;
+                        if seen <= INLINE {
+                            order.inline[seen - 1] = (u64::from(carries), c.index);
+                            usage_tail = recs;
+                        }
+                        ranked += usize::from(carries);
                         continue;
                     }
-                    None => continue,
+                    _ => continue,
                 };
                 ranked += usize::from(key.is_some());
                 order.place((key.unwrap_or(ABSENT), c.index), recs);
@@ -197,21 +203,6 @@ pub(crate) fn answer(
     if ranked == 0 {
         return Ok(write_abstain(w)?);
     }
-    // `usage` (no pairs): the view's own order, the candidates carrying the headroom first, then the others.
-    // The view was validated above, so every record reads.
-    let (carrying, bare) = if order.len == 0 {
-        (ranked, seen - ranked)
-    } else {
-        (0, 0)
-    };
-    let headroom = |carries: bool| {
-        Records::new(view)
-            .map_while(Result::ok)
-            .filter(|rec| rec.tag == tag::CANDIDATE)
-            .filter_map(|rec| rec.pod_tail::<CandidateRec>().ok())
-            .filter(move |(c, _)| (c.flags & C_HAS_RATE_HEADROOM != 0) == carries)
-            .map(|(c, _)| c.index)
-    };
     w.put_pod(
         tag::VERDICT,
         &Verdict {
@@ -220,10 +211,25 @@ pub(crate) fn answer(
         },
     )?;
     w.put_u32s(tag::ORDER, |words| {
-        order
-            .indices()
-            .chain(headroom(true).take(carrying))
-            .chain(headroom(false).take(bare))
+        if strategy != Some(USAGE) {
+            return order.indices().try_for_each(|index| words.push(index));
+        }
+        // Only usage reaches here. Replay candidate heads beyond the cached prefix when needed.
+        let headroom = |carries: bool| {
+            let tail = usage_tail
+                .map_while(Result::ok)
+                .filter(|rec| rec.tag == tag::CANDIDATE)
+                .filter_map(|rec| rec.pod_tail::<CandidateRec>().ok())
+                .map(|(c, _)| (u64::from(c.flags & C_HAS_RATE_HEADROOM != 0), c.index));
+            order.inline[..seen.min(INLINE)]
+                .iter()
+                .copied()
+                .chain(tail)
+                .filter_map(move |(flag, index)| (flag == u64::from(carries)).then_some(index))
+        };
+        headroom(true)
+            .take(ranked)
+            .chain(headroom(false).take(seen - ranked))
             .try_for_each(|index| words.push(index))
     })?;
     Ok(())

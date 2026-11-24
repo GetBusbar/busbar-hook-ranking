@@ -46,11 +46,7 @@ fn a_1_5_5_policy_key_is_dropped_into_the_canonical_bag() {
     ] {
         let loaded = load(older.as_bytes()).unwrap_or_else(|e| panic!("{older}: {e:?}"));
         let written = loaded.canonical.expect("an older bag is converted");
-        assert_eq!(
-            String::from_utf8(written.clone()).unwrap(),
-            canonical,
-            "{older}"
-        );
+        assert_eq!(std::str::from_utf8(&written).unwrap(), canonical, "{older}");
         // The canonical bag is a fixed point: loading it converts nothing.
         let again = load(&written).unwrap();
         assert!(
