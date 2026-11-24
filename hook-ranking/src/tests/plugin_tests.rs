@@ -43,6 +43,17 @@ fn a_1_5_5_policy_key_is_dropped_into_the_canonical_bag() {
             r#"{"policy":"fastest","expected_units":{"input":2.5}}"#,
             r#"{"expected_units":{"input":2.5}}"#,
         ),
+        (
+            r#"{
+                "policy": "usage",
+                "expected_units": {
+                    "input": 1,
+                    "fraction": 0.12345678901234567890123456789,
+                    "input": 9007199254740993
+                }
+            }"#,
+            r#"{"expected_units":{"fraction":0.12345678901234567890123456789,"input":9007199254740993}}"#,
+        ),
     ] {
         let loaded = load(older.as_bytes()).unwrap_or_else(|e| panic!("{older}: {e:?}"));
         let written = loaded.canonical.expect("an older bag is converted");
@@ -132,4 +143,17 @@ fn a_malformed_bag_is_refused_in_one_line_without_the_fragment() {
         assert!(!text.contains(" at line "), "{text:?}");
         assert!(!text.contains("cheapest"), "{text:?}");
     }
+}
+
+#[test]
+fn an_unknown_key_with_control_characters_is_reported_on_one_line() {
+    let bag = br#"{"expected\n\tunits": {}}"#;
+    let fail = load(bag).expect_err("refused");
+    let text = fail.text();
+    assert!(
+        text.contains(r#"unknown field `expected\n\tunits`"#),
+        "{text:?}"
+    );
+    assert!(!text.contains(char::is_control), "{text:?}");
+    assert!(!text.contains(" at line "), "{text:?}");
 }

@@ -21,20 +21,27 @@ use serde::{Deserialize, Serialize};
 use crate::rank::WORDS;
 use crate::{Ranking, ERROR_SETTINGS_REFUSED};
 
-/// The settings document in every shape this plugin accepts and, written back, the canonical one (`policy` is
-/// never written). A key that is present but of the wrong type (`null` included) is refused, as 1.5.5 refused
-/// it; absent is `None`.
-#[derive(Deserialize, Serialize)]
+/// The settings document in every shape this plugin accepts. A key that is present but of the wrong type
+/// (`null` included) is refused, as 1.5.5 refused it; absent is `None`.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Bag {
-    #[serde(default, deserialize_with = "present", skip_serializing)]
+    #[serde(default, deserialize_with = "present")]
     policy: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    expected_units: Option<BTreeMap<String, f64>>,
+}
+
+/// The legacy write-back drops `policy` and preserves the original tokens of the validated numbers.
+#[derive(Deserialize, Serialize)]
+struct CanonicalBag<'a> {
     #[serde(
+        borrow,
         default,
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    expected_units: Option<BTreeMap<String, f64>>,
+    expected_units: Option<BTreeMap<String, sonic_rs::LazyValue<'a>>>,
 }
 
 /// `Some` for any value the field's type accepts, so that `null` is the type's refusal and not "absent".
@@ -86,13 +93,21 @@ fn read(bytes: &[u8]) -> Result<Ranking, String> {
             ));
         }
     }
-    // Only the older shape is written back: the same bag without `policy`, `expected_units` as it was written.
-    let canonical = match bag.policy {
-        Some(_) => Some(
-            sonic_rs::to_vec(&bag)
+    let canonical = if bag.policy.is_some() {
+        let canonical = if bag.expected_units.is_some() {
+            sonic_rs::from_slice(bytes)
+                .map_err(|e| format!("the settings are not valid: {}", words(&e)))?
+        } else {
+            CanonicalBag {
+                expected_units: None,
+            }
+        };
+        Some(
+            sonic_rs::to_vec(&canonical)
                 .map_err(|_| "the canonical settings could not be encoded".to_owned())?,
-        ),
-        None => None,
+        )
+    } else {
+        None
     };
     Ok(Ranking {
         expected_units: bag.expected_units.unwrap_or_default(),
@@ -104,16 +119,24 @@ fn read(bytes: &[u8]) -> Result<Ranking, String> {
 /// would echo the operator's bag, and a refusal is one line.
 fn words(e: &sonic_rs::Error) -> String {
     let mut text = e.to_string();
-    if e.line() == 0 {
-        return text;
+    if e.line() != 0 {
+        let position = format!(" at line {} column {}", e.line(), e.column());
+        let at = text.match_indices(&position).find_map(|(at, _)| {
+            let rest = &text[at + position.len()..];
+            (rest.is_empty() || rest.starts_with("\n\n\t")).then_some(at)
+        });
+        if let Some(at) = at {
+            text.truncate(at);
+        }
     }
-    let position = format!(" at line {} column {}", e.line(), e.column());
-    let suffix = text.match_indices(&position).map(|(at, _)| at).find(|&at| {
-        let rest = &text[at + position.len()..];
-        rest.is_empty() || rest.starts_with("\n\n\t")
-    });
-    if let Some(at) = suffix {
-        text.truncate(at);
+    // Serde can quote a decoded key in the message itself.
+    let mut words = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            words.extend(ch.escape_default());
+        } else {
+            words.push(ch);
+        }
     }
-    text
+    words
 }
