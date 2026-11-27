@@ -8,7 +8,7 @@
 
 use super::*;
 use busbar_plugin_abi::fail::refused::R_INVALID;
-use busbar_plugin_abi::hook::{C_HAS_COST, S_GROUP};
+use busbar_plugin_abi::hook::S_GROUP;
 use busbar_plugin_abi::records::Reply;
 use busbar_plugin_abi::types::Status;
 
@@ -18,8 +18,6 @@ struct C {
     latency_ms: Option<u64>,
     rate_headroom_ppm: Option<u32>,
     concurrency: u32,
-    /// The scalar `cost_per_mtok_micros`, which no ranking reads.
-    scalar_micros: Option<u64>,
     /// (class, price, expected units); a `None` price is `COST_UNPRICED`.
     terms: Vec<(&'static str, Option<f64>, f64)>,
 }
@@ -31,7 +29,6 @@ fn c(index: u32) -> C {
         latency_ms: None,
         rate_headroom_ppm: None,
         concurrency: 1,
-        scalar_micros: None,
         terms: Vec::new(),
     }
 }
@@ -70,8 +67,6 @@ fn rec(index: u32) -> CandidateRec {
     CandidateRec {
         index,
         flags: 0,
-        context_max: 0,
-        cost_per_mtok_micros: 0,
         latency_ms: 0,
         budget_remaining_micros: 0,
         error_rate_ppm: 0,
@@ -94,10 +89,6 @@ fn put_candidate(v: &mut Reply, cand: &C) {
     if let Some(ppm) = cand.rate_headroom_ppm {
         head.flags |= C_HAS_RATE_HEADROOM;
         head.rate_headroom_ppm = ppm;
-    }
-    if let Some(micros) = cand.scalar_micros {
-        head.flags |= C_HAS_COST;
-        head.cost_per_mtok_micros = micros;
     }
     let mut tail = Reply::new();
     tail.put_text(tag::C_MEMBER, "m").unwrap();
@@ -613,20 +604,16 @@ fn invalid_prices_and_units_are_unknown_costs() {
     );
 }
 
-/// A candidate with no `C_COST_TERM` has no estimate: the scalar cost field is never a substitute for the
-/// recipe, with or without overrides, and a known recipe stays ahead of a missing one.
+/// A candidate with no `C_COST_TERM` has no estimate (the record states no price of its own: PT2b F5), with or
+/// without overrides, and a known recipe stays ahead of a missing one.
 #[test]
-fn a_missing_recipe_is_unknown_and_the_scalar_cost_is_never_used() {
-    let scalar = |index, micros| C {
-        scalar_micros: Some(micros),
-        ..c(index)
-    };
-    let pool = [scalar(0, 1), scalar(1, 9)];
+fn a_missing_recipe_is_unknown() {
+    let pool = [c(0), c(1)];
     assert_eq!(rank("cheapest", &pool), None);
     let overrides = BTreeMap::from([("work".to_owned(), 0.0)]);
     assert_eq!(answered(&view(Some("cheapest"), &pool), &overrides), None);
     assert_eq!(
-        rank("cheapest", &[scalar(0, 1), priced(1, Some(9.0))]),
+        rank("cheapest", &[c(0), priced(1, Some(9.0))]),
         Some(vec![1, 0])
     );
 }

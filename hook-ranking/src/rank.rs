@@ -116,8 +116,8 @@ impl Order {
 /// With `units` (the live per-class overrides; `cheapest` only) the walk also makes the estimated routing
 /// cost: each term's card price times its expected units, the override for its class if there is one, else
 /// the term's own. `None` is an unknown cost, never a free one: no term at all, an unpriced term
-/// (`COST_UNPRICED`), or a price, units or total that is not finite and non-negative. The candidate head's
-/// scalar cost figure is never a substitute for the recipe. This is a routing estimate only; it never
+/// (`COST_UNPRICED`), or a price, units or total that is not finite and non-negative. The candidate head
+/// states no price: the recipe is the only cost. This is a routing estimate only; it never
 /// changes the card or billing.
 fn cost(tail: &[u8], units: Option<&BTreeMap<String, f64>>) -> Result<Option<f64>, RecErr> {
     // A known total is finite and never `-0.0` (`0.0 + -0.0` is `0.0`), so its bits order as it does; it is

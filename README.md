@@ -51,8 +51,8 @@ For a cost recipe, `cheapest` sums each term's card-priced routing price per uni
 quantity. Configured floating prices retain their original precision for routing; exact integer billing is
 unchanged. Duplicate class terms remain separate and each uses the override. Empty, malformed, overflowed or
 unknown-price estimates sort last; an override of zero does not turn an unknown price into zero. An explicitly
-known zero price remains valid. A missing recipe is unknown, even when a candidate carries a scalar cost
-figure. Only the recipe supplies routing cost. These estimates do not alter billing or the rate card.
+known zero price remains valid. A missing recipe is unknown: a candidate carries no price of its own, so only the
+recipe supplies routing cost. These estimates do not alter billing or the rate card.
 
 Ties use ascending candidate `index`, independent of input order. Missing signals stay reachable at the end,
 also in `index` order; `fastest` does not probe unsampled candidates. `usage` keeps the view's order within
