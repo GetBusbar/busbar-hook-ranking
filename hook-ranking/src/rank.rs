@@ -36,28 +36,29 @@ const FASTEST: usize = 1;
 const LEAST_BUSY: usize = 2;
 const USAGE: usize = 3;
 
-/// The key of a candidate without the strategy's signal: after every key a signal makes.
+/// The common key for absent signals; the separate absence flag puts them after every present signal.
 const ABSENT: u64 = u64::MAX;
 
 /// How many candidates are kept in order on the stack; a larger pool takes one heap buffer.
 const INLINE: usize = 16;
 
-/// Four-byte alignment keeps each entry at 12 bytes when a middle insertion shifts its neighbors.
-/// Read both fields by value so the key can be loaded from its actual alignment.
+/// Four-byte alignment keeps each entry at 16 bytes, including the absence flag that preserves full-range
+/// latency ordering. Read fields by value so the key can be loaded from its actual alignment.
 #[repr(C, packed(4))]
 #[derive(Clone, Copy)]
 struct Entry {
     key: u64,
     index: u32,
+    absent: bool,
 }
 
 impl Entry {
-    fn pair(self) -> (u64, u32) {
-        (self.key, self.index)
+    fn sort_key(self) -> (bool, u64, u32) {
+        (self.absent, self.key, self.index)
     }
 }
 
-/// Signal rankings keep their `(key, index)` pairs in order as they arrive. For `usage`, the same inline
+/// Signal rankings keep their `(absent, key, index)` entries in order as they arrive. For `usage`, the same inline
 /// storage caches the first candidates' headroom presence and index in view order.
 struct Order {
     inline: [Entry; INLINE],
@@ -70,10 +71,10 @@ impl Order {
     /// Puts `entry` in its place. `rest` is the view after this candidate: a pool that outgrows the stack
     /// counts its remaining candidates from it, once.
     fn place(&mut self, entry: Entry, rest: Records<'_>) {
-        let pair = entry.pair();
+        let pair = entry.sort_key();
         if self.heap.is_empty() {
             if self.len < INLINE {
-                let at = self.inline[..self.len].partition_point(|placed| placed.pair() < pair);
+                let at = self.inline[..self.len].partition_point(|placed| placed.sort_key() < pair);
                 self.inline.copy_within(at..self.len, at + 1);
                 self.inline[at] = entry;
                 self.len += 1;
@@ -85,12 +86,16 @@ impl Order {
             self.heap.reserve_exact(INLINE + 1 + more);
             self.heap.extend(self.inline.iter().copied());
         }
-        if self.heap.back().is_some_and(|last| last.pair() <= pair) {
+        if self.heap.back().is_some_and(|last| last.sort_key() <= pair) {
             self.heap.push_back(entry);
-        } else if self.heap.front().is_some_and(|first| pair <= first.pair()) {
+        } else if self
+            .heap
+            .front()
+            .is_some_and(|first| pair <= first.sort_key())
+        {
             self.heap.push_front(entry);
         } else {
-            let at = self.heap.partition_point(|placed| placed.pair() < pair);
+            let at = self.heap.partition_point(|placed| placed.sort_key() < pair);
             self.heap.insert(at, entry);
         }
     }
@@ -168,7 +173,11 @@ pub(crate) fn answer(
 ) -> Result<(), Fail> {
     let mut strategy = None;
     let mut order = Order {
-        inline: [Entry { key: 0, index: 0 }; INLINE],
+        inline: [Entry {
+            key: 0,
+            index: 0,
+            absent: false,
+        }; INLINE],
         len: 0,
         heap: VecDeque::new(),
     };
@@ -194,9 +203,7 @@ pub(crate) fn answer(
                 seen += 1;
                 let key = match strategy {
                     Some(CHEAPEST) => cost.map(f64::to_bits),
-                    Some(FASTEST) => {
-                        (c.flags & C_HAS_LATENCY != 0).then_some(c.latency_ms.min(ABSENT - 1))
-                    }
+                    Some(FASTEST) => (c.flags & C_HAS_LATENCY != 0).then_some(c.latency_ms),
                     // `!` puts the most free concurrency first.
                     Some(LEAST_BUSY) => Some(u64::from(!c.available_concurrency)),
                     Some(USAGE) => {
@@ -205,6 +212,7 @@ pub(crate) fn answer(
                             order.inline[seen - 1] = Entry {
                                 key: u64::from(carries),
                                 index: c.index,
+                                absent: false,
                             };
                             usage_tail = recs;
                         }
@@ -218,6 +226,7 @@ pub(crate) fn answer(
                     Entry {
                         key: key.unwrap_or(ABSENT),
                         index: c.index,
+                        absent: key.is_none(),
                     },
                     recs,
                 );
@@ -249,7 +258,7 @@ pub(crate) fn answer(
             order.inline[..seen.min(INLINE)]
                 .iter()
                 .copied()
-                .map(Entry::pair)
+                .map(|entry| (entry.key, entry.index))
                 .chain(tail)
                 .filter_map(move |(flag, index)| (flag == u64::from(carries)).then_some(index))
         };
