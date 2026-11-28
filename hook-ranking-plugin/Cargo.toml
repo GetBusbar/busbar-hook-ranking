@@ -11,7 +11,7 @@ description = "First-party signed kind:hook plugin cdylib: the ranking hook, pac
 [lib]
 # cdylib: the DROPPED-IN image (a signed tarball in `plugins/`), exporting `busbar_plugin`.
 # rlib: what `cargo test` links (a cdylib-only package builds a trivial test harness and never
-# produces the library). The conformance suites admit the release cdylib `BUSBAR_PLUGIN_CDYLIB` names.
+# produces the library). The conformance runner admits the release cdylib.
 crate-type = ["cdylib", "rlib"]
 
 [features]
@@ -28,3 +28,6 @@ workspace = true
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-hook-ranking = { path = "../hook-ranking" }
 busbar-plugin-sdk = { workspace = true }
+
+[package.metadata.busbar.test-artifacts]
+cdylib = ["BUSBAR_TEST_RANKING_CDYLIB"]

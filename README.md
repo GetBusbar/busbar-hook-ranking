@@ -72,9 +72,9 @@ CI builds it in its own step with no dev units.
 ## Tests
 
 CI runs the ranking and wire tests (a view built the way core builds it is ranked and answered as `VERDICT` +
-`ORDER`), the settings and 1.5.5 conversion tests, and the `docs/diagnostics.json` check. The conformance cases (the hook suite and the 1.5.5 migration) are data in
-`testing/conformance/cases.toml`; CI runs them with `busbar-plugin-conformance` against the built image. The repo has no
-`unsafe`.
+`ORDER`) and the settings and 1.5.5 conversion tests as plain unit tests, and the kind conformance run
+(`testing/conformance/cases.toml`: the hook suite, the migration cases and the settings refusals) against the built
+release image through the real loader.
 
 ## License
 

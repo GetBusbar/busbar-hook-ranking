@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The settings the plugin accepts, the 1.5.5 `policy` conversion `open` does (IF §7.2) and the plugin's
-//! declared error numbers. The plugin itself is driven through the SDK's suites in
-//! `hook-ranking-plugin/tests/conformance.rs`.
+//! declared error numbers. The plugin itself is driven through the kind conformance run in
+//! `testing/conformance/cases.toml`.
 
 use busbar_plugin_sdk::fail::refused;
+use busbar_plugin_sdk::json;
 
 use crate::settings::load;
 use crate::{ERRORS, ERROR_SETTINGS_REFUSED};
@@ -137,7 +138,7 @@ fn the_schema_policy_words_are_the_claimed_words() {
         #[serde(rename = "enum")]
         words: Vec<String>,
     }
-    let schema: Schema = sonic_rs::from_str(crate::SETTINGS_SCHEMA).expect("the schema is JSON");
+    let schema: Schema = json::parse_str(crate::SETTINGS_SCHEMA).expect("the schema is JSON");
     assert_eq!(schema.properties.policy.words, crate::rank::WORDS);
 }
 
@@ -179,35 +180,21 @@ fn an_unknown_key_with_control_characters_is_reported_on_one_line() {
     assert!(!text.contains(" at line "), "{text:?}");
 }
 
-/// C-ERRORS: `docs/diagnostics.json` (the operator-facing error book) lists exactly the live numbers the
-/// plugin declares in D_ERRORS, and every row's `code` is spelled `BUSBAR-<stamp>-<NNNN>` (the stamp is the
-/// package name, which `plugin!` takes from `CARGO_PKG_NAME`).
+/// C-ERRORS: `docs/diagnostics.json` lists exactly the declared numbers, each under this plugin's stamp name.
 #[test]
 fn diagnostics_json_matches_the_declared_error_numbers() {
-    use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
-
-    let file: sonic_rs::Value =
-        sonic_rs::from_slice(include_bytes!("../../../docs/diagnostics.json"))
-            .expect("docs/diagnostics.json is JSON");
-    let rows = file.as_array().expect("docs/diagnostics.json is an array");
-    let mut live: Vec<u16> = Vec::new();
-    for row in rows.iter() {
-        let number = row
-            .get("number")
-            .and_then(|v| v.as_u64())
-            .expect("every row has an integer number");
-        let code = format!("BUSBAR-{}-{number:04}", env!("CARGO_PKG_NAME"));
-        assert_eq!(
-            row.get("code").and_then(|v| v.as_str()),
-            Some(code.as_str())
-        );
-        if !row
-            .get("retired")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            live.push(u16::try_from(number).expect("a declared number fits u16"));
-        }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        code: String,
+        number: u16,
+        plugin: String,
     }
-    assert_eq!(live.as_slice(), ERRORS, "docs/diagnostics.json vs D_ERRORS");
+    let entries: Vec<Entry> =
+        json::parse_str(include_str!("../../../docs/diagnostics.json")).expect("the file is JSON");
+    let numbers: Vec<u16> = entries.iter().map(|e| e.number).collect();
+    assert_eq!(numbers, ERRORS);
+    for e in &entries {
+        assert_eq!(e.plugin, env!("CARGO_PKG_NAME"));
+        assert_eq!(e.code, format!("BUSBAR-{}-{}", e.plugin, e.number));
+    }
 }
