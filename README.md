@@ -72,11 +72,9 @@ CI builds it in its own step with no dev units.
 ## Tests
 
 CI runs the ranking and wire tests (a view built the way core builds it is ranked and answered as `VERDICT` +
-`ORDER`), the settings and 1.5.5 conversion tests, and the SDK's conformance suites
-(`busbar_plugin_test::suites::hook` and `suites::migrate`) over the linked plugin. CI exports the absolute path
-of the release cdylib as `BUSBAR_PLUGIN_CDYLIB` so the same suites admit the shipped image; a missing library
-fails the tests. No test uses `unsafe`: tests drive the plugin through `busbar-plugin-test` only (R131,
-`tests/abi_scan.rs`).
+`ORDER`), the settings and 1.5.5 conversion tests, and the `docs/diagnostics.json` check. The conformance cases (the hook suite and the 1.5.5 migration) are data in
+`testing/conformance/cases.toml`; CI runs them with `busbar-plugin-conformance` against the built image. The repo has no
+`unsafe`.
 
 ## License
 

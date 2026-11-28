@@ -14,16 +14,13 @@ description = "The ranking hook for busbar: cheapest / fastest / least_busy / us
 # symbol; this crate exports none.
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi and nothing else; third-party crates come
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else; third-party crates come
 # from the workspace table (`{ workspace = true }`), which is busbar's dependency policy. No plugin opens its
 # own socket, dials, binds or does TLS, and this one states no endpoint. JSON is sonic-rs (SERDE-JSON-EXIT).
 [dependencies]
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 serde = { workspace = true }
 sonic-rs = { workspace = true }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-busbar-plugin-test = { workspace = true }

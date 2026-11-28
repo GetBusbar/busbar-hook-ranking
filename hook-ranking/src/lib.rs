@@ -37,13 +37,13 @@ mod settings;
 
 use std::collections::BTreeMap;
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::hook::{self, Hook};
-use busbar_plugin_abi::host::Host;
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{settled, Full, Out};
-use busbar_plugin_abi::types::Bytes;
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::hook::{self, Hook};
+use busbar_plugin_sdk::host::Host;
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{settled, Full, Out};
+use busbar_plugin_sdk::types::Bytes;
 
 /// The error numbers this plugin raises (D_ERRORS; the docs are `docs/diagnostics.json`): a settings document
 /// `check` or `open` refused. Strictly ascending.
@@ -112,7 +112,7 @@ impl Open for Ranking {
     }
 }
 
-busbar_plugin_abi::plugin!(Hook, Ranking, former_names: "ranking");
+busbar_plugin_sdk::plugin!(Hook, Ranking, former_names: "ranking");
 
 #[cfg(test)]
 #[path = "tests/plugin_tests.rs"]

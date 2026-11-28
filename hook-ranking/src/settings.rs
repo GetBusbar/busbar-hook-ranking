@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_sdk::fail::{refused, Fail};
 use serde::{Deserialize, Serialize};
 
 use crate::rank::WORDS;

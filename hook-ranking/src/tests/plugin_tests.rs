@@ -5,7 +5,7 @@
 //! declared error numbers. The plugin itself is driven through the SDK's suites in
 //! `hook-ranking-plugin/tests/conformance.rs`.
 
-use busbar_plugin_abi::fail::refused;
+use busbar_plugin_sdk::fail::refused;
 
 use crate::settings::load;
 use crate::{ERRORS, ERROR_SETTINGS_REFUSED};
@@ -177,4 +177,37 @@ fn an_unknown_key_with_control_characters_is_reported_on_one_line() {
     );
     assert!(!text.contains(char::is_control), "{text:?}");
     assert!(!text.contains(" at line "), "{text:?}");
+}
+
+/// C-ERRORS: `docs/diagnostics.json` (the operator-facing error book) lists exactly the live numbers the
+/// plugin declares in D_ERRORS, and every row's `code` is spelled `BUSBAR-<stamp>-<NNNN>` (the stamp is the
+/// package name, which `plugin!` takes from `CARGO_PKG_NAME`).
+#[test]
+fn diagnostics_json_matches_the_declared_error_numbers() {
+    use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
+
+    let file: sonic_rs::Value =
+        sonic_rs::from_slice(include_bytes!("../../../docs/diagnostics.json"))
+            .expect("docs/diagnostics.json is JSON");
+    let rows = file.as_array().expect("docs/diagnostics.json is an array");
+    let mut live: Vec<u16> = Vec::new();
+    for row in rows.iter() {
+        let number = row
+            .get("number")
+            .and_then(|v| v.as_u64())
+            .expect("every row has an integer number");
+        let code = format!("BUSBAR-{}-{number:04}", env!("CARGO_PKG_NAME"));
+        assert_eq!(
+            row.get("code").and_then(|v| v.as_str()),
+            Some(code.as_str())
+        );
+        if !row
+            .get("retired")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            live.push(u16::try_from(number).expect("a declared number fits u16"));
+        }
+    }
+    assert_eq!(live.as_slice(), ERRORS, "docs/diagnostics.json vs D_ERRORS");
 }

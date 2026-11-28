@@ -27,10 +27,4 @@ workspace = true
 [dependencies]
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-hook-ranking = { path = "../hook-ranking" }
-busbar-plugin-abi = { workspace = true }
-
-[dev-dependencies]
-busbar-plugin-test = { workspace = true }
-
-[package.metadata.busbar.test-artifacts]
-cdylib = ["BUSBAR_TEST_RANKING_CDYLIB"]
+busbar-plugin-sdk = { workspace = true }

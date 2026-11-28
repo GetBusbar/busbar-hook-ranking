@@ -19,12 +19,12 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::hook::{
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::hook::{
     tag, CandidateRec, CostTermRec, Verdict, COST_UNPRICED, C_HAS_LATENCY, C_HAS_RATE_HEADROOM,
     S_ROUTING_POLICY, VERB_ABSTAIN, VERB_PREFER,
 };
-use busbar_plugin_abi::records::{tag::FACT_TEXT, FactTextRec, Full, RecErr, Records, Writer};
+use busbar_plugin_sdk::records::{tag::FACT_TEXT, FactTextRec, Full, RecErr, Records, Writer};
 
 /// The strategy words this plugin claims (its `D_WORD` items), in the order the indices below name; the last
 /// is `usage`.
