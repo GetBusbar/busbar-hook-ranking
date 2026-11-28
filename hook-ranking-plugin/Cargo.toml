@@ -28,6 +28,3 @@ workspace = true
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-hook-ranking = { path = "../hook-ranking" }
 busbar-plugin-sdk = { workspace = true }
-
-[package.metadata.busbar.test-artifacts]
-cdylib = ["BUSBAR_TEST_RANKING_CDYLIB"]

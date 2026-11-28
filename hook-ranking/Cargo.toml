@@ -23,7 +23,3 @@ serde = { workspace = true }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-# The sdk allocation watch (`ffi::test_watch`) the zero-allocation tests install as the global allocator.
-busbar-plugin-sdk = { workspace = true, features = ["test-support"] }
