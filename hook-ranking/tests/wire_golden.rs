@@ -236,7 +236,9 @@ fn views() -> Vec<(u32, Vec<u8>)> {
         view(Some("fastest"), |v| {
             let mut tail = Reply::new();
             tail.put_text(tag::C_MEMBER, "ok").unwrap();
-            tail.put(tag::C_PROVIDER, &[0xff]).unwrap();
+            tail.put(tag::C_PROVIDER, b"p").unwrap();
+            let mut tail = tail.as_bytes().to_vec();
+            tail.extend_from_slice(&[1, 2, 3]);
             v.put_pod_tail(
                 tag::CANDIDATE,
                 &CandidateRec {
@@ -251,7 +253,7 @@ fn views() -> Vec<(u32, Vec<u8>)> {
                     weight: 1,
                     available_concurrency: 1,
                 },
-                tail.as_bytes(),
+                &tail,
             )
             .unwrap();
         }),
