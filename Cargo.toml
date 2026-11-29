@@ -38,7 +38,7 @@ repository = "https://github.com/GetBusbar/busbar-hook-ranking"
 # Features that exist only for tests (ci/plugin-checks check 4). This workspace has none: its one
 # feature, `dropped-in`, is the shipped dropped-in door.
 [workspace.metadata.busbar]
-test-only-features = []
+test-only-features = ["busbar-hook-ranking/golden"]
 
 # The ONE fleet clippy allowance (coordinator ruling (a), 2026-10-19): every plugin-built ABI literal
 # spreads `..Type::ZERO` (the zero-spread guard, busbar #1207), which a literal naming every field
