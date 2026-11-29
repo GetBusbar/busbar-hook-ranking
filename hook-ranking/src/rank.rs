@@ -19,12 +19,28 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use busbar_plugin_sdk::fail::Fail;
-use busbar_plugin_sdk::hook::{
-    tag, CandidateRec, CostTermRec, Verdict, COST_UNPRICED, C_HAS_LATENCY, C_HAS_RATE_HEADROOM,
-    S_ROUTING_POLICY, VERB_ABSTAIN, VERB_PREFER,
+use busbar_plugin_sdk::typed::hook::{
+    Candidate, Item, Items, Malformed, Opinion, Part, Signal, View,
 };
-use busbar_plugin_sdk::records::{tag::FACT_TEXT, FactTextRec, Full, RecErr, Records, Writer};
+use busbar_plugin_sdk::typed::{Fail, Full};
+
+/// The two opinions this hook gives, so the ranking can be driven without the SDK's sink (the production one is
+/// [`Opinion`]).
+pub(crate) trait Opine {
+    /// No opinion.
+    fn abstain(&mut self) -> Result<(), Full>;
+    /// Route in this order (candidate indices, best first).
+    fn prefer(&mut self, order: impl IntoIterator<Item = u32>) -> Result<(), Full>;
+}
+
+impl Opine for Opinion<'_, '_> {
+    fn abstain(&mut self) -> Result<(), Full> {
+        Opinion::abstain(self)
+    }
+    fn prefer(&mut self, order: impl IntoIterator<Item = u32>) -> Result<(), Full> {
+        Opinion::prefer(self, order)
+    }
+}
 
 /// The strategy words this plugin claims (its `D_WORD` items), in the order the indices below name; the last
 /// is `usage`.
@@ -70,7 +86,7 @@ struct Order {
 impl Order {
     /// Puts `entry` in its place. `rest` is the view after this candidate: a pool that outgrows the stack
     /// counts its remaining candidates from it, once.
-    fn place(&mut self, entry: Entry, rest: Records<'_>) {
+    fn place(&mut self, entry: Entry, rest: Items<'_>) {
         let pair = entry.sort_key();
         if self.heap.is_empty() {
             if self.len < INLINE {
@@ -81,7 +97,7 @@ impl Order {
                 return;
             }
             let more = rest
-                .filter(|rec| matches!(rec, Ok(rec) if rec.tag == tag::CANDIDATE))
+                .filter(|item| matches!(item, Ok(Item::Candidate(_))))
                 .count();
             self.heap.reserve_exact(INLINE + 1 + more);
             self.heap.extend(self.inline.iter().copied());
@@ -110,66 +126,52 @@ impl Order {
     }
 }
 
-/// One walk of a candidate's nested tail. Every nested record must frame and every `C_COST_TERM` must read,
-/// whichever strategy ranks: a malformed tail is the error.
+/// One walk of a candidate's parts. Every part must frame and read (a malformed tail is the error), whichever
+/// strategy ranks.
 ///
 /// With `units` (the live per-class overrides; `cheapest` only) the walk also makes the estimated routing
 /// cost: each term's card price times its expected units, the override for its class if there is one, else
-/// the term's own. `None` is an unknown cost, never a free one: no term at all, an unpriced term
-/// (`COST_UNPRICED`), or a price, units or total that is not finite and non-negative. The candidate head
-/// states no price: the recipe is the only cost. This is a routing estimate only; it never
-/// changes the card or billing.
-fn cost(tail: &[u8], units: Option<&BTreeMap<String, f64>>) -> Result<Option<f64>, RecErr> {
+/// the term's own. `None` is an unknown cost, never a free one: no term at all, an unpriced term, or a price,
+/// units or total that is not finite and non-negative. The candidate head states no price: the recipe is the
+/// only cost. This is a routing estimate only; it never changes the card or billing.
+fn cost(
+    candidate: &Candidate<'_>,
+    units: Option<&BTreeMap<String, f64>>,
+) -> Result<Option<f64>, Malformed> {
     // A known total is finite and never `-0.0` (`0.0 + -0.0` is `0.0`), so its bits order as it does; it is
     // `NaN` from the first unknown term on.
     let mut total = 0.0;
     let mut priced = false;
-    for part in Records::new(tail) {
-        let part = part?;
-        if part.tag != tag::C_COST_TERM {
-            continue;
-        }
-        let (term, class) = part.pod_tail::<CostTermRec>()?;
-        let class = core::str::from_utf8(class).map_err(|_| RecErr::Utf8)?;
+    for part in candidate.parts() {
+        let Part::Cost(term) = part? else { continue };
         let Some(units) = units else { continue };
         priced = true;
-        let price = term.price_per_unit;
-        let units = units.get(class).copied().unwrap_or(term.expected_units);
-        let known = term.flags & COST_UNPRICED == 0
-            && price.is_finite()
-            && price >= 0.0
-            && units.is_finite()
-            && units >= 0.0;
-        total = if known {
-            total + price * units
-        } else {
-            f64::NAN
+        let expected = units
+            .get(term.class)
+            .copied()
+            .unwrap_or(term.expected_units);
+        total = match term.price_per_unit {
+            Some(price)
+                if price.is_finite() && price >= 0.0 && expected.is_finite() && expected >= 0.0 =>
+            {
+                total + price * expected
+            }
+            _ => f64::NAN,
         };
     }
     Ok((priced && total.is_finite()).then_some(total))
 }
 
-/// Writes `Abstain`: one `VERDICT`.
-pub(crate) fn write_abstain(w: &mut impl Writer) -> Result<(), Full> {
-    w.put_pod(
-        tag::VERDICT,
-        &Verdict {
-            verb: VERB_ABSTAIN,
-            reject_status: 0,
-        },
-    )
-}
-
-/// One POINT_ROUTE decision over `view`: `VERDICT`, and for a preference one `ORDER` record of the candidates'
-/// own indices, best first. A malformed frame anywhere in the view is the error, and nothing is written then.
+/// One POINT_ROUTE decision over `view`: an `Abstain`, or a preference of the candidates' own indices, best
+/// first. A malformed item anywhere in the view is the error, and nothing is written then.
 ///
 /// The view is read once. Its facts come before its candidates (IF §8.4), so the strategy is known when the
-/// first candidate is read; a word stated after a candidate is not read. Every other record (facts, budgets,
-/// the optional parts) is not this hook's to read and is skipped.
+/// first candidate is read; a word stated after a candidate is not read. Every other item (budgets, the
+/// optional parts) is not this hook's to read and is skipped.
 pub(crate) fn answer(
-    view: &[u8],
+    view: View<'_>,
     units: &BTreeMap<String, f64>,
-    w: &mut impl Writer,
+    out: &mut impl Opine,
 ) -> Result<(), Fail> {
     let mut strategy = None;
     let mut order = Order {
@@ -183,38 +185,32 @@ pub(crate) fn answer(
     };
     // The candidates read, and how many of them carry the strategy's signal.
     let (mut seen, mut ranked) = (0_usize, 0_usize);
-    let mut recs = Records::new(view);
-    let mut usage_tail = Records::new(&[]);
-    while let Some(rec) = recs.next() {
-        let rec = rec?;
-        match rec.tag {
-            FACT_TEXT => {
-                let (fact, text) = rec.pod_tail::<FactTextRec>()?;
-                if fact.key == S_ROUTING_POLICY {
-                    let word = core::str::from_utf8(text).map_err(|_| RecErr::Utf8)?;
-                    if seen == 0 {
-                        strategy = WORDS.iter().position(|claimed| *claimed == word);
-                    }
+    let mut items = view.items();
+    let mut usage_tail = items;
+    while let Some(item) = items.next() {
+        match item? {
+            Item::Text(signal, word) if signal == Signal::ROUTING_POLICY => {
+                if seen == 0 {
+                    strategy = WORDS.iter().position(|claimed| *claimed == word);
                 }
             }
-            tag::CANDIDATE => {
-                let (c, tail) = rec.pod_tail::<CandidateRec>()?;
-                let cost = cost(tail, (strategy == Some(CHEAPEST)).then_some(units))?;
+            Item::Candidate(c) => {
+                let cost = cost(&c, (strategy == Some(CHEAPEST)).then_some(units))?;
                 seen += 1;
                 let key = match strategy {
                     Some(CHEAPEST) => cost.map(f64::to_bits),
-                    Some(FASTEST) => (c.flags & C_HAS_LATENCY != 0).then_some(c.latency_ms),
+                    Some(FASTEST) => c.latency_ms(),
                     // `!` puts the most free concurrency first.
-                    Some(LEAST_BUSY) => Some(u64::from(!c.available_concurrency)),
+                    Some(LEAST_BUSY) => Some(u64::from(!c.available_concurrency())),
                     Some(USAGE) => {
-                        let carries = c.flags & C_HAS_RATE_HEADROOM != 0;
+                        let carries = c.rate_headroom_ppm().is_some();
                         if seen <= INLINE {
                             order.inline[seen - 1] = Entry {
                                 key: u64::from(carries),
-                                index: c.index,
+                                index: c.index(),
                                 absent: false,
                             };
-                            usage_tail = recs;
+                            usage_tail = items;
                         }
                         ranked += usize::from(carries);
                         continue;
@@ -225,49 +221,41 @@ pub(crate) fn answer(
                 order.place(
                     Entry {
                         key: key.unwrap_or(ABSENT),
-                        index: c.index,
+                        index: c.index(),
                         absent: key.is_none(),
                     },
-                    recs,
+                    items,
                 );
             }
             _ => {}
         }
     }
     if ranked == 0 {
-        return Ok(write_abstain(w)?);
+        return Ok(out.abstain()?);
     }
-    w.put_pod(
-        tag::VERDICT,
-        &Verdict {
-            verb: VERB_PREFER,
-            reject_status: 0,
-        },
-    )?;
-    w.put_u32s(tag::ORDER, |words| {
-        if strategy != Some(USAGE) {
-            return order.indices().try_for_each(|index| words.push(index));
-        }
-        // Only usage reaches here. Replay candidate heads beyond the cached prefix when needed.
-        let headroom = |carries: bool| {
-            let tail = usage_tail
-                .map_while(Result::ok)
-                .filter(|rec| rec.tag == tag::CANDIDATE)
-                .filter_map(|rec| rec.pod_tail::<CandidateRec>().ok())
-                .map(|(c, _)| (u64::from(c.flags & C_HAS_RATE_HEADROOM != 0), c.index));
-            order.inline[..seen.min(INLINE)]
-                .iter()
-                .copied()
-                .map(|entry| (entry.key, entry.index))
-                .chain(tail)
-                .filter_map(move |(flag, index)| (flag == u64::from(carries)).then_some(index))
-        };
+    if strategy != Some(USAGE) {
+        return Ok(out.prefer(order.indices())?);
+    }
+    // Only usage reaches here. Replay candidate heads beyond the cached prefix when needed.
+    let headroom = |carries: bool| {
+        let tail = usage_tail
+            .map_while(Result::ok)
+            .filter_map(|item| match item {
+                Item::Candidate(c) => Some((u64::from(c.rate_headroom_ppm().is_some()), c.index())),
+                _ => None,
+            });
+        order.inline[..seen.min(INLINE)]
+            .iter()
+            .copied()
+            .map(|entry| (entry.key, entry.index))
+            .chain(tail)
+            .filter_map(move |(flag, index)| (flag == u64::from(carries)).then_some(index))
+    };
+    Ok(out.prefer(
         headroom(true)
             .take(ranked)
-            .chain(headroom(false).take(seen - ranked))
-            .try_for_each(|index| words.push(index))
-    })?;
-    Ok(())
+            .chain(headroom(false).take(seen - ranked)),
+    )?)
 }
 
 #[cfg(test)]

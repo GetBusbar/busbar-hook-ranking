@@ -8,8 +8,12 @@
 
 use super::*;
 use busbar_plugin_sdk::fail::refused::R_INVALID;
-use busbar_plugin_sdk::hook::S_GROUP;
-use busbar_plugin_sdk::records::Reply;
+use busbar_plugin_sdk::hook::{
+    tag, CandidateRec, CostTermRec, COST_UNPRICED, C_HAS_LATENCY, C_HAS_RATE_HEADROOM, S_GROUP,
+    S_ROUTING_POLICY,
+};
+use busbar_plugin_sdk::records::{tag::FACT_TEXT, FactTextRec, Records, Reply, Writer};
+use busbar_plugin_sdk::typed::hook::View;
 use busbar_plugin_sdk::types::Status;
 
 /// One candidate as a test states it.
@@ -124,37 +128,36 @@ fn plane_defaults() -> BTreeMap<String, f64> {
     BTreeMap::new()
 }
 
-/// The answer to `view`: `None` for `Abstain` (one `VERDICT`, nothing else), else the `ORDER` of a preference.
+/// The one opinion a test's sink recorded.
+#[derive(Default)]
+struct Said {
+    verb: &'static str,
+    order: Vec<u32>,
+    count: usize,
+}
+
+impl Opine for Said {
+    fn abstain(&mut self) -> Result<(), Full> {
+        self.verb = "abstain";
+        self.count += 1;
+        Ok(())
+    }
+    fn prefer(&mut self, order: impl IntoIterator<Item = u32>) -> Result<(), Full> {
+        self.verb = "prefer";
+        self.order = order.into_iter().collect();
+        self.count += 1;
+        Ok(())
+    }
+}
+
+/// The answer to `view`: `None` for `Abstain`, else the order of a preference.
 fn answered(view: &Reply, units: &BTreeMap<String, f64>) -> Option<Vec<u32>> {
-    let mut out = Reply::new();
-    answer(view.as_bytes(), units, &mut out).expect("a well-formed view answers");
-    assert_eq!(out.len() % 8, 0, "whole records");
-    let mut recs = Records::new(out.as_bytes());
-    let verdict = recs.next().expect("a VERDICT").expect("framed");
-    assert_eq!(verdict.tag, tag::VERDICT, "VERDICT is first");
-    let head: Verdict = verdict.pod().expect("a Verdict pod");
-    assert_eq!(head.reject_status, 0);
-    let order = recs.next().map(|r| {
-        let r = r.expect("framed");
-        assert_eq!(r.tag, tag::ORDER);
-        assert_eq!(r.body.len() % 4, 0, "u32 words and nothing else");
-        r.body
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| u32::from_le_bytes(*b))
-            .collect::<Vec<_>>()
-    });
-    assert!(recs.next().is_none(), "nothing follows ORDER");
-    match head.verb {
-        VERB_ABSTAIN => {
-            assert!(order.is_none(), "Abstain carries no ORDER");
-            None
-        }
-        verb => {
-            assert_eq!(verb, VERB_PREFER);
-            Some(order.expect("a preference carries its ORDER"))
-        }
+    let mut said = Said::default();
+    answer(View::new(view.as_bytes()), units, &mut said).expect("a well-formed view answers");
+    assert_eq!(said.count, 1, "exactly one opinion");
+    match said.verb {
+        "abstain" => None,
+        _ => Some(said.order),
     }
 }
 
@@ -524,17 +527,12 @@ fn a_ranked_answer_orders_every_candidate_once() {
 #[test]
 fn the_order_body_is_the_indices_as_they_were_read() {
     let pool = [free(0, 5), free(u32::MAX, 9), free(1, 1)];
-    let mut out = Reply::new();
-    answer(
+    let (status, out) = on(
         view(Some("least_busy"), &pool).as_bytes(),
         &plane_defaults(),
-        &mut out,
-    )
-    .unwrap();
-    let order = Records::new(out.as_bytes())
-        .nth(1)
-        .expect("ORDER")
-        .expect("framed");
+    );
+    assert_eq!(status, 0);
+    let order = Records::new(&out).nth(1).expect("ORDER").expect("framed");
     let want: Vec<u8> = [u32::MAX, 0, 1]
         .into_iter()
         .flat_map(u32::to_le_bytes)
@@ -667,10 +665,11 @@ fn duplicate_cost_terms_each_use_the_class_override() {
 }
 
 fn assert_view_refused(view: &[u8]) {
-    let mut out = Reply::new();
-    let fail = answer(view, &plane_defaults(), &mut out).expect_err("malformed view is refused");
+    let mut said = Said::default();
+    let fail = answer(View::new(view), &plane_defaults(), &mut said)
+        .expect_err("malformed view is refused");
     assert_eq!((fail.status(), fail.code()), (Status::REFUSED, R_INVALID));
-    assert_eq!(out.len(), 0, "nothing was answered");
+    assert_eq!(said.count, 0, "nothing was answered");
 }
 
 /// The facts before the candidates and the records the hook does not read (budgets, the content document) are
