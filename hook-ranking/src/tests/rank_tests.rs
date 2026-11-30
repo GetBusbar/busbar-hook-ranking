@@ -12,7 +12,7 @@ use busbar_plugin_sdk::hook::{
     tag, CandidateRec, CostTermRec, COST_UNPRICED, C_HAS_LATENCY, C_HAS_RATE_HEADROOM, S_GROUP,
     S_ROUTING_POLICY,
 };
-use busbar_plugin_sdk::records::{tag::FACT_TEXT, FactTextRec, Records, Reply, Writer};
+use busbar_plugin_sdk::records::{tag::FACT_TEXT, FactTextRec, Reply, Writer};
 use busbar_plugin_sdk::typed::hook::View;
 use busbar_plugin_sdk::types::Status;
 
@@ -522,22 +522,15 @@ fn a_ranked_answer_orders_every_candidate_once() {
     }
 }
 
-/// An index is the candidate's own, written as it was read: the extremes of a u32 go out whole, as u32
-/// little-endian words with no padding inside the body.
+/// An index is the candidate's own, handed to the sink as it was read: the extremes of a u32 go out whole (the
+/// SDK's `Opinion::prefer` writes them as the ORDER body's u32 little-endian words).
 #[test]
 fn the_order_body_is_the_indices_as_they_were_read() {
     let pool = [free(0, 5), free(u32::MAX, 9), free(1, 1)];
-    let (status, out) = on(
-        view(Some("least_busy"), &pool).as_bytes(),
-        &plane_defaults(),
+    assert_eq!(
+        answered(&view(Some("least_busy"), &pool), &plane_defaults()),
+        Some(vec![u32::MAX, 0, 1])
     );
-    assert_eq!(status, 0);
-    let order = Records::new(&out).nth(1).expect("ORDER").expect("framed");
-    let want: Vec<u8> = [u32::MAX, 0, 1]
-        .into_iter()
-        .flat_map(u32::to_le_bytes)
-        .collect();
-    assert_eq!((order.tag, order.body), (tag::ORDER, &want[..]));
 }
 
 /// Unknown or malformed recipe data never becomes a price: a price or units that is not finite and
