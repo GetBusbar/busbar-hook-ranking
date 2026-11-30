@@ -4,9 +4,7 @@
 //! The wire golden recorder (test code; the engine's busbar-plugin-test `golden`, which this repository does not
 //! link): drives this plugin's linked image through its real entries, the crossings core makes, and records every
 //! answer byte for byte, one line per crossing: `<label> <status> <hex>`. Equal transcripts are identical wire bytes.
-//! NEEDs are answered by the caller (`need_res` builds one answer); each step is recorded.
-
-#![allow(dead_code)]
+//! NEEDs are answered by the caller; each step is recorded.
 
 use std::fmt::Write as _;
 
@@ -16,8 +14,6 @@ use busbar_plugin_sdk::ffi::image::Admitted;
 use busbar_plugin_sdk::ffi::{Kind, LinkedPlugin};
 use busbar_plugin_sdk::host::Host;
 use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
-use busbar_plugin_sdk::records::{tag, Reply, Writer};
-use busbar_plugin_sdk::secret as wire;
 use busbar_plugin_sdk::types::{Bytes, Call, Status};
 
 /// Answers every crypto call "unsupported": a transcript never depends on keys or randomness.
@@ -54,115 +50,6 @@ fn cross(log: &mut String, label: &str, f: impl FnOnce(&mut OutLease) -> Status)
     }
     log.push('\n');
     bytes
-}
-
-/// A secret image's transcript: describe; check, then open, with `settings`; resolve each of `refs` (a reference's
-/// settings JSON, sent as core sends it: one CONFIG record), answering each NEED step with `answer(need records)`.
-pub fn secret(
-    plugin: &'static LinkedPlugin,
-    settings: &[u8],
-    refs: &[&[u8]],
-    mut answer: impl FnMut(&[u8]) -> Vec<u8>,
-) -> String {
-    let mut log = String::new();
-    let image = Admitted::linked(plugin).expect("a linked image");
-    cross(&mut log, "describe", |lease| image.describe(&HOST, lease));
-    let open =
-        |flags, lease: &mut OutLease, inst: &mut Option<Instance<wire::Marker>>| match image
-            .open::<wire::Marker>(
-            &HOST,
-            settings.to_vec(),
-            flags,
-            lease,
-        ) {
-            OpenAnswer::Done(status, opened) => {
-                *inst = opened;
-                status
-            }
-            OpenAnswer::Chain(_) => Status::FAULT,
-        };
-    let mut inst = None;
-    cross(&mut log, "check", |lease| {
-        open(OPEN_DRY_RUN, lease, &mut None)
-    });
-    cross(&mut log, "open", |lease| open(0, lease, &mut inst));
-    let Some(inst) = inst else { return log };
-    for (n, reference) in refs.iter().enumerate() {
-        let mut request = Reply::new();
-        request
-            .put(tag::CONFIG, reference)
-            .expect("a reference record");
-        let mut bufs = ChainBufs::new();
-        let at = bufs.push(request.as_bytes().to_vec());
-        let mut chain = None;
-        let mut need = cross(&mut log, &format!("resolve.{n}"), |lease| {
-            let pack = |b: &ChainBufs, f: &mut dyn FnMut(&Call<'_>) -> Status| {
-                wire::pack::resolve(0, b.get(at), |c| f(c))
-            };
-            match inst.start(wire::slot::resolve, bufs, pack, lease) {
-                Started::Done(status) => status,
-                Started::Need(c) => {
-                    chain = Some(c);
-                    Status::NEED
-                }
-            }
-        });
-        for step in 1..=16 {
-            let Some(c) = chain.as_mut() else { break };
-            let results = answer(&need);
-            let mut done = false;
-            need = cross(&mut log, &format!("resolve.{n}.{step}"), |lease| {
-                match c.resume(results, lease) {
-                    Resumed::Need => Status::NEED,
-                    Resumed::Done(status, _) => {
-                        done = true;
-                        status
-                    }
-                }
-            });
-            if done {
-                chain = None;
-            }
-        }
-    }
-    log
-}
-
-/// One NEED_RES record as core's need router writes it: `op`, `status`, `a`, data0, then data1's header pairs (a
-/// non-OK answer carries only its status). Every field native-endian, the record padded to 8.
-pub fn need_res(op: u32, status: u32, a: u64, data0: &[u8], pairs1: &[(&str, &[u8])]) -> Vec<u8> {
-    let ok = status == 0;
-    let mut data1 = Vec::new();
-    for (name, value) in pairs1.iter().filter(|_| ok) {
-        let body = 8 + name.len() + value.len();
-        data1.extend_from_slice(&tag::PAIR.to_ne_bytes());
-        data1.extend_from_slice(&[0, 0]);
-        data1.extend_from_slice(&(body as u32).to_ne_bytes());
-        data1.extend_from_slice(&(name.len() as u32).to_ne_bytes());
-        data1.extend_from_slice(&[0; 4]);
-        data1.extend_from_slice(name.as_bytes());
-        data1.extend_from_slice(value);
-        data1.resize(data1.len().next_multiple_of(8), 0);
-    }
-    let (a, data0) = if ok { (a, data0) } else { (0, &[][..]) };
-    let mut out = Vec::new();
-    out.extend_from_slice(&tag::NEED_RES.to_ne_bytes());
-    out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(&((40 + data0.len() + data1.len()) as u32).to_ne_bytes());
-    for word in [op, status] {
-        out.extend_from_slice(&word.to_ne_bytes());
-    }
-    for word in [a, 0] {
-        out.extend_from_slice(&word.to_ne_bytes());
-    }
-    for len in [data0.len(), data1.len()] {
-        out.extend_from_slice(&(len as u32).to_ne_bytes());
-    }
-    out.extend_from_slice(&[0; 8]);
-    out.extend_from_slice(data0);
-    out.extend_from_slice(&data1);
-    out.resize(out.len().next_multiple_of(8), 0);
-    out
 }
 
 /// Describe, then check and open with `settings`, each recorded: the opened instance of kind `K`, if any.
@@ -261,78 +148,6 @@ pub fn hook(
             &inst,
             kind::slot::on_io,
             bufs,
-            pack,
-            &mut answer,
-        );
-    }
-    log
-}
-
-/// One deliver core makes: stream, delivery id, attempt, and the batch's lines (sent as one TEXT record each, the
-/// line count stated as core states it).
-pub struct Deliver<'a> {
-    pub stream: u32,
-    pub delivery: u64,
-    pub attempt: u32,
-    pub lines: &'a [&'a [u8]],
-}
-
-/// An export image's transcript: describe; check, then open, with `settings`; each of `delivers` (and its NEED steps,
-/// answered with `answer(need records)`); each `(scope, snapshot records)` of `renders`; each delivery id of
-/// `confirms`.
-pub fn export(
-    plugin: &'static LinkedPlugin,
-    settings: &[u8],
-    delivers: &[Deliver<'_>],
-    renders: &[(u32, &[u8])],
-    confirms: &[u64],
-    mut answer: impl FnMut(&[u8]) -> Vec<u8>,
-) -> String {
-    use busbar_plugin_sdk::export as kind;
-    let mut log = String::new();
-    let Some(inst) = admit::<kind::Marker>(&mut log, plugin, settings) else {
-        return log;
-    };
-    for (n, d) in delivers.iter().enumerate() {
-        let mut batch = Reply::new();
-        for line in d.lines {
-            batch.put(tag::TEXT, line).expect("a line record");
-        }
-        let mut bufs = ChainBufs::new();
-        let at = bufs.push(batch.as_bytes().to_vec());
-        let lines = u32::try_from(d.lines.len()).expect("a line count");
-        let pack = |b: &ChainBufs, f: &mut dyn FnMut(&Call<'_>) -> Status| {
-            kind::pack::deliver(0, d.stream, d.delivery, d.attempt, lines, b.get(at), |c| {
-                f(c)
-            })
-        };
-        chain(
-            &mut log,
-            &format!("deliver.{n}"),
-            &inst,
-            kind::slot::deliver,
-            bufs,
-            pack,
-            &mut answer,
-        );
-    }
-    for (n, &(scope, snapshot)) in renders.iter().enumerate() {
-        cross(&mut log, &format!("render.{n}"), |lease| {
-            kind::pack::render(0, scope, Bytes::new(snapshot), |c| {
-                inst.call(kind::slot::render, c, lease)
-            })
-        });
-    }
-    for (n, &delivery) in confirms.iter().enumerate() {
-        let pack = |_: &ChainBufs, f: &mut dyn FnMut(&Call<'_>) -> Status| {
-            kind::pack::confirm(0, delivery, |c| f(c))
-        };
-        chain(
-            &mut log,
-            &format!("confirm.{n}"),
-            &inst,
-            kind::slot::confirm,
-            ChainBufs::new(),
             pack,
             &mut answer,
         );
