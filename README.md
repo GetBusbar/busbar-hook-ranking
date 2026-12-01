@@ -51,8 +51,8 @@ For a cost recipe, `cheapest` sums each term's card-priced routing price per uni
 quantity. Configured floating prices retain their original precision for routing; exact integer billing is
 unchanged. Duplicate class terms remain separate and each uses the override. Empty, malformed, overflowed or
 unknown-price estimates sort last; an override of zero does not turn an unknown price into zero. An explicitly
-known zero price remains valid. A missing recipe is unknown, even when a candidate carries a scalar cost
-figure. Only the recipe supplies routing cost. These estimates do not alter billing or the rate card.
+known zero price remains valid. A missing recipe is unknown: a candidate carries no price of its own, so only the
+recipe supplies routing cost. These estimates do not alter billing or the rate card.
 
 Ties use ascending candidate `index`, independent of input order. Missing signals stay reachable at the end,
 also in `index` order; `fastest` does not probe unsampled candidates. `usage` keeps the view's order within
@@ -72,11 +72,9 @@ CI builds it in its own step with no dev units.
 ## Tests
 
 CI runs the ranking and wire tests (a view built the way core builds it is ranked and answered as `VERDICT` +
-`ORDER`), the settings and 1.5.5 conversion tests, and the SDK's conformance suites
-(`busbar_plugin_test::suites::hook` and `suites::migrate`) over the linked plugin. CI exports the absolute path
-of the release cdylib as `BUSBAR_PLUGIN_CDYLIB` so the same suites admit the shipped image; a missing library
-fails the tests. No test uses `unsafe`: tests drive the plugin through `busbar-plugin-test` only (R131,
-`tests/abi_scan.rs`).
+`ORDER`) and the settings and 1.5.5 conversion tests as plain unit tests, and the kind conformance run
+(`testing/conformance/cases.toml`: the hook suite, the migration cases and the settings refusals) against the built
+release image through the real loader.
 
 ## License
 

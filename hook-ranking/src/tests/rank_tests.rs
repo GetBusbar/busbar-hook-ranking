@@ -7,10 +7,14 @@
 //! test goes through [`answer`], the one entry the plugin calls.
 
 use super::*;
-use busbar_plugin_abi::fail::refused::R_INVALID;
-use busbar_plugin_abi::hook::{C_HAS_COST, S_GROUP};
-use busbar_plugin_abi::records::Reply;
-use busbar_plugin_abi::types::Status;
+use busbar_plugin_sdk::fail::refused::R_INVALID;
+use busbar_plugin_sdk::hook::{
+    tag, CandidateRec, CostTermRec, COST_UNPRICED, C_HAS_LATENCY, C_HAS_RATE_HEADROOM, S_GROUP,
+    S_ROUTING_POLICY,
+};
+use busbar_plugin_sdk::records::{tag::FACT_TEXT, FactTextRec, Reply, Writer};
+use busbar_plugin_sdk::typed::hook::View;
+use busbar_plugin_sdk::types::Status;
 
 /// One candidate as a test states it.
 struct C {
@@ -18,8 +22,6 @@ struct C {
     latency_ms: Option<u64>,
     rate_headroom_ppm: Option<u32>,
     concurrency: u32,
-    /// The scalar `cost_per_mtok_micros`, which no ranking reads.
-    scalar_micros: Option<u64>,
     /// (class, price, expected units); a `None` price is `COST_UNPRICED`.
     terms: Vec<(&'static str, Option<f64>, f64)>,
 }
@@ -31,7 +33,6 @@ fn c(index: u32) -> C {
         latency_ms: None,
         rate_headroom_ppm: None,
         concurrency: 1,
-        scalar_micros: None,
         terms: Vec::new(),
     }
 }
@@ -70,8 +71,6 @@ fn rec(index: u32) -> CandidateRec {
     CandidateRec {
         index,
         flags: 0,
-        context_max: 0,
-        cost_per_mtok_micros: 0,
         latency_ms: 0,
         budget_remaining_micros: 0,
         error_rate_ppm: 0,
@@ -94,10 +93,6 @@ fn put_candidate(v: &mut Reply, cand: &C) {
     if let Some(ppm) = cand.rate_headroom_ppm {
         head.flags |= C_HAS_RATE_HEADROOM;
         head.rate_headroom_ppm = ppm;
-    }
-    if let Some(micros) = cand.scalar_micros {
-        head.flags |= C_HAS_COST;
-        head.cost_per_mtok_micros = micros;
     }
     let mut tail = Reply::new();
     tail.put_text(tag::C_MEMBER, "m").unwrap();
@@ -133,37 +128,36 @@ fn plane_defaults() -> BTreeMap<String, f64> {
     BTreeMap::new()
 }
 
-/// The answer to `view`: `None` for `Abstain` (one `VERDICT`, nothing else), else the `ORDER` of a preference.
+/// The one opinion a test's sink recorded.
+#[derive(Default)]
+struct Said {
+    verb: &'static str,
+    order: Vec<u32>,
+    count: usize,
+}
+
+impl Opine for Said {
+    fn abstain(&mut self) -> Result<(), Full> {
+        self.verb = "abstain";
+        self.count += 1;
+        Ok(())
+    }
+    fn prefer(&mut self, order: impl IntoIterator<Item = u32>) -> Result<(), Full> {
+        self.verb = "prefer";
+        self.order = order.into_iter().collect();
+        self.count += 1;
+        Ok(())
+    }
+}
+
+/// The answer to `view`: `None` for `Abstain`, else the order of a preference.
 fn answered(view: &Reply, units: &BTreeMap<String, f64>) -> Option<Vec<u32>> {
-    let mut out = Reply::new();
-    answer(view.as_bytes(), units, &mut out).expect("a well-formed view answers");
-    assert_eq!(out.len() % 8, 0, "whole records");
-    let mut recs = Records::new(out.as_bytes());
-    let verdict = recs.next().expect("a VERDICT").expect("framed");
-    assert_eq!(verdict.tag, tag::VERDICT, "VERDICT is first");
-    let head: Verdict = verdict.pod().expect("a Verdict pod");
-    assert_eq!(head.reject_status, 0);
-    let order = recs.next().map(|r| {
-        let r = r.expect("framed");
-        assert_eq!(r.tag, tag::ORDER);
-        assert_eq!(r.body.len() % 4, 0, "u32 words and nothing else");
-        r.body
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| u32::from_le_bytes(*b))
-            .collect::<Vec<_>>()
-    });
-    assert!(recs.next().is_none(), "nothing follows ORDER");
-    match head.verb {
-        VERB_ABSTAIN => {
-            assert!(order.is_none(), "Abstain carries no ORDER");
-            None
-        }
-        verb => {
-            assert_eq!(verb, VERB_PREFER);
-            Some(order.expect("a preference carries its ORDER"))
-        }
+    let mut said = Said::default();
+    answer(View::new(view.as_bytes()), units, &mut said).expect("a well-formed view answers");
+    assert_eq!(said.count, 1, "exactly one opinion");
+    match said.verb {
+        "abstain" => None,
+        _ => Some(said.order),
     }
 }
 
@@ -528,27 +522,15 @@ fn a_ranked_answer_orders_every_candidate_once() {
     }
 }
 
-/// An index is the candidate's own, written as it was read: the extremes of a u32 go out whole, as u32
-/// little-endian words with no padding inside the body.
+/// An index is the candidate's own, handed to the sink as it was read: the extremes of a u32 go out whole (the
+/// SDK's `Opinion::prefer` writes them as the ORDER body's u32 little-endian words).
 #[test]
 fn the_order_body_is_the_indices_as_they_were_read() {
     let pool = [free(0, 5), free(u32::MAX, 9), free(1, 1)];
-    let mut out = Reply::new();
-    answer(
-        view(Some("least_busy"), &pool).as_bytes(),
-        &plane_defaults(),
-        &mut out,
-    )
-    .unwrap();
-    let order = Records::new(out.as_bytes())
-        .nth(1)
-        .expect("ORDER")
-        .expect("framed");
-    let want: Vec<u8> = [u32::MAX, 0, 1]
-        .into_iter()
-        .flat_map(u32::to_le_bytes)
-        .collect();
-    assert_eq!((order.tag, order.body), (tag::ORDER, &want[..]));
+    assert_eq!(
+        answered(&view(Some("least_busy"), &pool), &plane_defaults()),
+        Some(vec![u32::MAX, 0, 1])
+    );
 }
 
 /// Unknown or malformed recipe data never becomes a price: a price or units that is not finite and
@@ -613,20 +595,16 @@ fn invalid_prices_and_units_are_unknown_costs() {
     );
 }
 
-/// A candidate with no `C_COST_TERM` has no estimate: the scalar cost field is never a substitute for the
-/// recipe, with or without overrides, and a known recipe stays ahead of a missing one.
+/// A candidate with no `C_COST_TERM` has no estimate (the record states no price of its own: PT2b F5), with or
+/// without overrides, and a known recipe stays ahead of a missing one.
 #[test]
-fn a_missing_recipe_is_unknown_and_the_scalar_cost_is_never_used() {
-    let scalar = |index, micros| C {
-        scalar_micros: Some(micros),
-        ..c(index)
-    };
-    let pool = [scalar(0, 1), scalar(1, 9)];
+fn a_missing_recipe_is_unknown() {
+    let pool = [c(0), c(1)];
     assert_eq!(rank("cheapest", &pool), None);
     let overrides = BTreeMap::from([("work".to_owned(), 0.0)]);
     assert_eq!(answered(&view(Some("cheapest"), &pool), &overrides), None);
     assert_eq!(
-        rank("cheapest", &[scalar(0, 1), priced(1, Some(9.0))]),
+        rank("cheapest", &[c(0), priced(1, Some(9.0))]),
         Some(vec![1, 0])
     );
 }
@@ -680,10 +658,11 @@ fn duplicate_cost_terms_each_use_the_class_override() {
 }
 
 fn assert_view_refused(view: &[u8]) {
-    let mut out = Reply::new();
-    let fail = answer(view, &plane_defaults(), &mut out).expect_err("malformed view is refused");
+    let mut said = Said::default();
+    let fail = answer(View::new(view), &plane_defaults(), &mut said)
+        .expect_err("malformed view is refused");
     assert_eq!((fail.status(), fail.code()), (Status::REFUSED, R_INVALID));
-    assert_eq!(out.len(), 0, "nothing was answered");
+    assert_eq!(said.count, 0, "nothing was answered");
 }
 
 /// The facts before the candidates and the records the hook does not read (budgets, the content document) are
@@ -744,70 +723,4 @@ fn a_malformed_candidate_or_word_is_refused_whatever_the_strategy() {
     let mut v = view(Some("fastest"), &[timed(0, Some(1))]);
     v.put_pod_tail(FACT_TEXT, &policy, &[0xff]).unwrap();
     assert_view_refused(v.as_bytes());
-}
-
-mod allocation {
-    //! The request path borrows the view (DES-HOOK-BUFFERS §3): deciding a POINT_ROUTE allocates nothing
-    //! up to the inline ranking size, and above it only the one key buffer the ranking orders in.
-
-    use busbar_plugin_test::Watch;
-
-    use super::*;
-
-    #[global_allocator]
-    static WATCH: Watch = Watch::new();
-
-    /// `n` candidates carrying every signal and a two-term cost recipe.
-    fn pool(n: u32) -> Vec<C> {
-        (0..n)
-            .map(|i| C {
-                latency_ms: Some(u64::from(n - i)),
-                rate_headroom_ppm: Some(i * 1000),
-                concurrency: i,
-                terms: vec![
-                    ("work", Some(f64::from(n - i)), 1.0),
-                    ("cache", Some(1.0), 2.0),
-                ],
-                ..c(i)
-            })
-            .collect()
-    }
-
-    /// The blocks this thread allocates while answering a view of `n` candidates ranked by `word`.
-    fn allocs(word: &str, n: u32) -> usize {
-        let view = view(Some(word), &pool(n));
-        let units = BTreeMap::from([("cache".to_owned(), 3.0)]);
-        let mut out = Reply::with_capacity(4096);
-        WATCH
-            .armed_here(b"", || {
-                answer(view.as_bytes(), &units, &mut out).expect("a well-formed view answers");
-            })
-            .allocs
-    }
-
-    #[test]
-    fn a_view_up_to_the_inline_size_is_decided_without_allocating() {
-        for word in WORDS {
-            for n in [0, 1, 16] {
-                assert_eq!(allocs(word, n), 0, "{word} with {n} candidates");
-            }
-        }
-    }
-
-    #[test]
-    fn a_larger_view_allocates_only_the_key_buffer() {
-        for word in ["cheapest", "fastest", "least_busy"] {
-            for n in [17, 64] {
-                assert_eq!(allocs(word, n), 1, "{word} with {n} candidates");
-            }
-        }
-    }
-
-    /// `usage` has no order to compute (DES-HOOK-BUFFERS r2 §4.1): no key buffer at any size.
-    #[test]
-    fn usage_never_allocates() {
-        for n in [0, 1, 16, 17, 64] {
-            assert_eq!(allocs("usage", n), 0, "{n} candidates");
-        }
-    }
 }

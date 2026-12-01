@@ -1,0 +1,77 @@
+format = "busbar.conformance.cases/1"
+kind = "hook"
+
+# Former tests/abi_scan.rs: the engine R131 scan over every test-reachable file of this repository.
+[source]
+dir = "../.."
+
+[image]
+former_names = ["ranking"]
+
+[describe]
+name = "busbar-hook-ranking"
+schema = true
+
+# Former tests/conformance.rs: the hook suite over a current bag (the strategy is the view's word, so the
+# bag holds no `policy`) and over the empty bag.
+[[hook]]
+name = "the hook suite passes"
+settings = '{"expected_units":{"input":2.5}}'
+
+[[hook]]
+name = "the hook suite passes on an empty bag"
+settings = '{}'
+
+# A 1.5.5 bag converts on open: `policy` is dropped, `expected_units` kept, and the canonical bag is the
+# settled answer (no CORE_CFG: this plugin files nothing with core).
+[[migrate]]
+name = "a 1.5.5 bag with a policy and expected_units is converted"
+bag = '{"policy":"cheapest","expected_units":{"input":2.5}}'
+expect = { settled = { config = '{"expected_units":{"input":2.5}}' } }
+
+[[migrate]]
+name = "a 1.5.5 bag with only a policy is converted to the empty bag"
+bag = '{"policy":"usage"}'
+expect = { settled = { config = '{}' } }
+
+# A current bag is canonical already: nothing is written back.
+[[migrate]]
+name = "a current bag settles nothing"
+bag = '{"expected_units":{"input":2.5}}'
+expect = { settled = {} }
+
+# A 1.5.5 bag naming a strategy this plugin never claimed is refused, as 1.5.5 refused it.
+[[migrate]]
+name = "a 1.5.5 bag with an unknown strategy is refused"
+bag = '{"policy":"weighted"}'
+expect = { refused = "R_CONFIG" }
+
+[[open]]
+name = "the empty bag opens"
+settings = {}
+expect = "ok"
+
+
+[[open]]
+name = "an expected_units override opens"
+settings = { expected_units = { input = 2.5 } }
+expect = "ok"
+
+
+[[open]]
+name = "an unknown key is refused with the declared number"
+settings = { bogus = 1 }
+expect = "config"
+code = "R_CONFIG"
+error = "BUSBAR-busbar-hook-ranking-7150"
+text = "bogus"
+
+
+[[open]]
+name = "a negative expected unit is refused"
+settings = { expected_units = { input = -1 } }
+expect = "config"
+code = "R_CONFIG"
+error = "BUSBAR-busbar-hook-ranking-7150"
+text = "expected_units['input']"
+

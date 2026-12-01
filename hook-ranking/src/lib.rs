@@ -37,13 +37,8 @@ mod settings;
 
 use std::collections::BTreeMap;
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::hook::{self, Hook};
-use busbar_plugin_abi::host::Host;
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{settled, Full, Out};
-use busbar_plugin_abi::types::Bytes;
+use busbar_plugin_sdk::typed::hook::{Hook, HookDescribe, Opinion, Point, View};
+use busbar_plugin_sdk::typed::{Ctx, Describe, Fail, Full, Plugin, Settled};
 
 /// The error numbers this plugin raises (D_ERRORS; the docs are `docs/diagnostics.json`): a settings document
 /// `check` or `open` refused. Strictly ascending.
@@ -64,55 +59,54 @@ pub struct Ranking {
     canonical: Option<Vec<u8>>,
 }
 
-impl Hook for Ranking {
-    /// POINT_ROUTE: rank the view's candidates by the strategy word it carries. It reads no prompt, no body
-    /// and no caller (no `FB_*` fact is declared), and never needs I/O. Any other point is not this plugin's
-    /// (it is declared only for POINT_ROUTE) and answers `Abstain`.
-    fn on(&self, _h: &Host, point: u32, view: Bytes<'_>, out: &mut Out<'_>) -> Result<(), Fail> {
-        if point == hook::POINT_ROUTE {
-            rank::answer(view.get(), &self.expected_units, out)
-        } else {
-            rank::write_abstain(out).map_err(Fail::from)
-        }
-    }
-}
+impl Plugin for Ranking {
+    const SCHEMA: &'static str = SETTINGS_SCHEMA;
 
-impl Open for Ranking {
     /// Reads the settings (any shape `settings` supports), converting a 1.5.5 bag on the way. No Need.
-    async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        config.with(settings::load)
+    /// `check` is the default: the same parse, no state kept.
+    fn open(_cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
+        settings::load(settings)
     }
 
     /// The canonical bag, only when `open` converted an older one (current = nothing written).
-    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
+    fn settled(&self, out: &mut Settled<'_, '_>) -> Result<(), Full> {
         match &self.canonical {
-            Some(bag) => settled::config(w, bag),
+            Some(bag) => out.config(bag),
             None => Ok(()),
         }
     }
 
-    /// DRY_RUN: the same parse `open` does, no state. This plugin names no endpoint.
-    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        settings::load(config).map(drop)
-    }
-
-    /// `on` is the one method; the four strategy words are declared for POINT_ROUTE.
+    /// `on` is the one method; the four strategy words are declared for POINT_ROUTE. This plugin names no
+    /// endpoint.
     fn describe(d: &mut Describe<'_>) {
-        d.methods(hook::M_ON);
-        d.schema(SETTINGS_SCHEMA);
         d.errors(ERRORS);
-        let points = hook::Points {
-            mask: 1 << hook::POINT_ROUTE,
-            _r: 0,
-        };
-        d.item_pod_nested(hook::tag::D_POINTS, &points, |_| Ok(()));
+        d.points(&[Point::ROUTE]);
         for word in rank::WORDS {
-            d.item_text(hook::tag::D_WORD, word);
+            d.word(word);
         }
     }
 }
 
-busbar_plugin_abi::plugin!(Hook, Ranking, former_names: "ranking");
+impl Hook for Ranking {
+    /// POINT_ROUTE: rank the view's candidates by the strategy word it carries. It reads no prompt, no body
+    /// and no caller (no `FB_*` fact is declared), and never needs I/O. Any other point is not this plugin's
+    /// (it is declared only for POINT_ROUTE) and answers `Abstain`.
+    fn on(
+        &self,
+        _cx: Ctx<'_>,
+        point: Point,
+        view: View<'_>,
+        out: &mut Opinion<'_, '_>,
+    ) -> Result<(), Fail> {
+        if point == Point::ROUTE {
+            rank::answer(view, &self.expected_units, out)
+        } else {
+            Ok(out.abstain()?)
+        }
+    }
+}
+
+busbar_plugin_sdk::typed_plugin!(Hook, Ranking, former_names: "ranking");
 
 #[cfg(test)]
 #[path = "tests/plugin_tests.rs"]

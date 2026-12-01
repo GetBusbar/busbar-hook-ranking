@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The settings the plugin accepts, the 1.5.5 `policy` conversion `open` does (IF §7.2) and the plugin's
-//! declared error numbers. The plugin itself is driven through the SDK's suites in
-//! `hook-ranking-plugin/tests/conformance.rs`.
+//! declared error numbers. The plugin itself is driven through the kind conformance run in
+//! `testing/conformance/cases.toml`.
 
-use busbar_plugin_abi::fail::refused;
+use busbar_plugin_sdk::fail::refused;
+use busbar_plugin_sdk::json;
 
 use crate::settings::load;
 use crate::{ERRORS, ERROR_SETTINGS_REFUSED};
@@ -137,7 +138,7 @@ fn the_schema_policy_words_are_the_claimed_words() {
         #[serde(rename = "enum")]
         words: Vec<String>,
     }
-    let schema: Schema = sonic_rs::from_str(crate::SETTINGS_SCHEMA).expect("the schema is JSON");
+    let schema: Schema = json::parse_str(crate::SETTINGS_SCHEMA).expect("the schema is JSON");
     assert_eq!(schema.properties.policy.words, crate::rank::WORDS);
 }
 
@@ -177,4 +178,23 @@ fn an_unknown_key_with_control_characters_is_reported_on_one_line() {
     );
     assert!(!text.contains(char::is_control), "{text:?}");
     assert!(!text.contains(" at line "), "{text:?}");
+}
+
+/// C-ERRORS: `docs/diagnostics.json` lists exactly the declared numbers, each under this plugin's stamp name.
+#[test]
+fn diagnostics_json_matches_the_declared_error_numbers() {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        code: String,
+        number: u16,
+        plugin: String,
+    }
+    let entries: Vec<Entry> =
+        json::parse_str(include_str!("../../../docs/diagnostics.json")).expect("the file is JSON");
+    let numbers: Vec<u16> = entries.iter().map(|e| e.number).collect();
+    assert_eq!(numbers, ERRORS);
+    for e in &entries {
+        assert_eq!(e.plugin, env!("CARGO_PKG_NAME"));
+        assert_eq!(e.code, format!("BUSBAR-{}-{}", e.plugin, e.number));
+    }
 }

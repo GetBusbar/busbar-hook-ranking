@@ -15,7 +15,8 @@
 
 use std::collections::BTreeMap;
 
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_sdk::json;
+use busbar_plugin_sdk::typed::{refused, Fail};
 use serde::{Deserialize, Serialize};
 
 use crate::rank::WORDS;
@@ -41,7 +42,7 @@ struct CanonicalBag<'a> {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    expected_units: Option<BTreeMap<String, sonic_rs::LazyValue<'a>>>,
+    expected_units: Option<BTreeMap<String, json::LazyValue<'a>>>,
 }
 
 /// `Some` for any value the field's type accepts, so that `null` is the type's refusal and not "absent".
@@ -73,8 +74,8 @@ fn read(bytes: &[u8]) -> Result<Ranking, String> {
             ))
         }
     };
-    let bag: Bag = sonic_rs::from_slice(bytes)
-        .map_err(|e| format!("the settings are not valid: {}", words(&e)))?;
+    let bag: Bag =
+        json::parse(bytes).map_err(|e| format!("the settings are not valid: {}", e.message()))?;
     if let Some(word) = bag.policy.as_deref().filter(|word| !WORDS.contains(word)) {
         return Err(format!(
             "no strategy '{}' (one of {WORDS:?})",
@@ -95,15 +96,15 @@ fn read(bytes: &[u8]) -> Result<Ranking, String> {
     }
     let canonical = if bag.policy.is_some() {
         let canonical = if bag.expected_units.is_some() {
-            sonic_rs::from_slice(bytes)
-                .map_err(|e| format!("the settings are not valid: {}", words(&e)))?
+            json::parse(bytes)
+                .map_err(|e| format!("the settings are not valid: {}", e.message()))?
         } else {
             CanonicalBag {
                 expected_units: None,
             }
         };
         Some(
-            sonic_rs::to_vec(&canonical)
+            json::to_vec(&canonical)
                 .map_err(|_| "the canonical settings could not be encoded".to_owned())?,
         )
     } else {
@@ -113,30 +114,4 @@ fn read(bytes: &[u8]) -> Result<Ranking, String> {
         expected_units: bag.expected_units.unwrap_or_default(),
         canonical,
     })
-}
-
-/// sonic-rs's words for `e`, without the ` at line L column C` and input fragment it appends: the fragment
-/// would echo the operator's bag, and a refusal is one line.
-fn words(e: &sonic_rs::Error) -> String {
-    let mut text = e.to_string();
-    if e.line() != 0 {
-        let position = format!(" at line {} column {}", e.line(), e.column());
-        let suffix = text.match_indices(&position).map(|(at, _)| at).find(|&at| {
-            let rest = &text[at + position.len()..];
-            rest.is_empty() || rest.starts_with("\n\n\t")
-        });
-        if let Some(at) = suffix {
-            text.truncate(at);
-        }
-    }
-    // Serde can quote a decoded key in the message itself.
-    let mut words = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-            words.extend(ch.escape_default());
-        } else {
-            words.push(ch);
-        }
-    }
-    words
 }
