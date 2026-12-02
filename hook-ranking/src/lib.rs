@@ -11,7 +11,6 @@
 //! A 1.5.5 bag also carried `policy`; `settings` drops it inside `open`, and `settled` hands the canonical
 //! bag back (IF §7.2). Pushed configuration is core's reconfigure (`check`, then a new `open`): this plugin
 //! has no configure, checkpoint or version-ordering code of its own.
-
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
