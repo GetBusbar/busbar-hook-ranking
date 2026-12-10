@@ -771,3 +771,73 @@ fn a_malformed_candidate_or_word_is_refused_whatever_the_strategy() {
     v.put_pod_tail(FACT_TEXT, &policy, &[0xff]).unwrap();
     assert_view_refused(v.as_bytes());
 }
+
+#[test]
+fn deferred_spill_avoids_allocating_without_signal_and_replays_on_first_signal() {
+    let empty = Reply::new();
+    let empty_items = View::new(empty.as_bytes()).items();
+    let mut order = Order {
+        inline: [Entry {
+            key: 0,
+            index: 0,
+            absent: false,
+        }; INLINE],
+        len: 0,
+        deferred: 0,
+        heap: Vec::new(),
+    };
+    for index in 0..(INLINE as u32 + 12) {
+        order.place(
+            Entry {
+                key: ABSENT,
+                index,
+                absent: true,
+            },
+            0,
+            empty_items,
+            empty_items,
+        );
+    }
+    assert_eq!(order.heap.capacity(), 0);
+    assert_eq!(order.deferred, 12);
+
+    // Absent-only pools past INLINE abstain for both fastest and cheapest, while still refusing malformed tails.
+    let n = INLINE as u32 + 8;
+    let all_absent: Vec<C> = (0..n).rev().map(|i| timed(i, None)).collect();
+    for word in ["fastest", "cheapest"] {
+        assert_eq!(rank(word, &all_absent), None, "{word}");
+        let mut bad = view(Some(word), &all_absent);
+        bad.put_pod_tail(tag::CANDIDATE, &rec(n), &[1, 2, 3])
+            .unwrap();
+        assert_view_refused(bad.as_bytes());
+    }
+
+    // First usable signal arrives after several deferred absent candidates and interleaved non-candidate records.
+    let mut v = view(Some("fastest"), &all_absent[..INLINE]);
+    for cand in &all_absent[INLINE..INLINE + 4] {
+        v.put(tag::CONTENT, &[0; 2 * core::mem::size_of::<CandidateRec>()])
+            .unwrap();
+        v.put_text(tag::B_ID, "ignored").unwrap();
+        put_candidate(&mut v, cand);
+    }
+    put_candidate(&mut v, &timed(100, Some(50)));
+    put_candidate(&mut v, &timed(101, None));
+    put_candidate(&mut v, &timed(102, Some(10)));
+    put_candidate(&mut v, &timed(103, Some(50)));
+    let mut expected = vec![102, 100, 103];
+    let mut absent_indices: Vec<u32> = all_absent[..INLINE + 4]
+        .iter()
+        .map(|cand| cand.index)
+        .chain([101])
+        .collect();
+    absent_indices.sort_unstable();
+    expected.extend(absent_indices);
+    assert_eq!(answered(&v, &plane_defaults()), Some(expected));
+
+    // Only the very last candidate carries a signal (more == 0 at spill time).
+    let mut last_only: Vec<C> = (0..n).rev().map(|i| priced(i, None)).collect();
+    last_only.push(priced(99, Some(1.0)));
+    let mut expected_last = vec![99];
+    expected_last.extend(0..n);
+    assert_eq!(rank("cheapest", &last_only), Some(expected_last));
+}
