@@ -74,19 +74,24 @@ impl Entry {
     }
 }
 
-/// Signal rankings keep inline entries in order and sort spilled entries before emitting them. For `usage`,
-/// the inline storage caches the first candidates' headroom presence and index in view order.
+/// Signal rankings keep inline entries in order, defer absent overflow until a usable signal appears, and
+/// sort spilled entries before emitting them. For `usage`, the inline storage caches the first candidates'
+/// headroom presence and index in view order.
 struct Order {
     inline: [Entry; INLINE],
     len: usize,
-    /// Empty until a pool outgrows `inline`; then every pair, in one allocation sized for the whole pool.
+    /// Absent candidates seen past `inline` before the first usable signal; replayed only when spilling.
+    deferred: usize,
+    /// Empty until a pool with a usable signal outgrows `inline`; then every pair, in one allocation sized for
+    /// the whole pool.
     heap: Vec<Entry>,
 }
 
 impl Order {
-    /// Inserts `entry` in order inline or appends it to the heap. `rest` is the view after this candidate: a pool that outgrows the stack
-    /// counts its remaining candidates from it, once.
-    fn place(&mut self, entry: Entry, rest: Items<'_>) {
+    /// Inserts `entry` in order inline, defers absent overflow before any usable signal, or appends it to the
+    /// heap. `tail` is the view after the `INLINE`-th candidate; `rest` is the view after this candidate: a
+    /// pool that outgrows the stack with a usable signal counts its remaining candidates from it, once.
+    fn place(&mut self, entry: Entry, ranked: usize, tail: Items<'_>, rest: Items<'_>) {
         if self.heap.is_empty() {
             if self.len < INLINE {
                 let pair = entry.sort_key();
@@ -96,11 +101,30 @@ impl Order {
                 self.len += 1;
                 return;
             }
+            if ranked == 0 {
+                self.deferred += 1;
+                return;
+            }
             let more = rest
                 .filter(|item| matches!(item, Ok(Item::Candidate(_))))
                 .count();
-            self.heap.reserve_exact(INLINE + 1 + more);
+            self.heap.reserve_exact(INLINE + self.deferred + 1 + more);
             self.heap.extend(self.inline.iter().copied());
+            if self.deferred > 0 {
+                self.heap.extend(
+                    tail.map_while(Result::ok)
+                        .filter_map(|item| match item {
+                            Item::Candidate(c) => Some(Entry {
+                                key: ABSENT,
+                                index: c.index(),
+                                absent: true,
+                            }),
+                            _ => None,
+                        })
+                        .take(self.deferred),
+                );
+                self.deferred = 0;
+            }
         }
         self.heap.push(entry);
     }
@@ -175,12 +199,13 @@ pub(crate) fn answer(
             absent: false,
         }; INLINE],
         len: 0,
+        deferred: 0,
         heap: Vec::new(),
     };
     // The candidates read, and how many of them carry the strategy's signal.
     let (mut seen, mut ranked) = (0_usize, 0_usize);
     let mut items = view.items();
-    let mut usage_tail = items;
+    let mut tail = items;
     while let Some(item) = items.next() {
         match item? {
             Item::Text(signal, word) if signal == Signal::ROUTING_POLICY => {
@@ -204,7 +229,7 @@ pub(crate) fn answer(
                                 index: c.index(),
                                 absent: false,
                             };
-                            usage_tail = items;
+                            tail = items;
                         }
                         ranked += usize::from(carries);
                         continue;
@@ -218,8 +243,13 @@ pub(crate) fn answer(
                         index: c.index(),
                         absent: key.is_none(),
                     },
+                    ranked,
+                    tail,
                     items,
                 );
+                if seen == INLINE {
+                    tail = items;
+                }
             }
             _ => {}
         }
@@ -232,12 +262,10 @@ pub(crate) fn answer(
     }
     // Only usage reaches here. Replay candidate heads beyond the cached prefix when needed.
     let headroom = |carries: bool| {
-        let tail = usage_tail
-            .map_while(Result::ok)
-            .filter_map(|item| match item {
-                Item::Candidate(c) => Some((u64::from(c.rate_headroom_ppm().is_some()), c.index())),
-                _ => None,
-            });
+        let tail = tail.map_while(Result::ok).filter_map(|item| match item {
+            Item::Candidate(c) => Some((u64::from(c.rate_headroom_ppm().is_some()), c.index())),
+            _ => None,
+        });
         order.inline[..seen.min(INLINE)]
             .iter()
             .copied()
