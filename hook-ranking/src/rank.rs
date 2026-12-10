@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The ranking: one pass over a POINT_ROUTE view (IF §8.4) that reads the strategy word, validates every
-//! candidate and keeps the candidates in order as they are read. The word is the view's
+//! candidate and orders the candidates before giving an opinion. The word is the view's
 //! `FACT_TEXT(S_ROUTING_POLICY)`, one of the four hook words the plugin declares (`D_WORD`). `weighted` is NOT
 //! a word of this plugin: it is the engine's non-removable inline SWRR floor, and this plugin never ranks it.
 //!
@@ -17,7 +17,7 @@
 //! `Abstain` (no opinion, the default SWRR), as it is for a view with no word or a word this plugin does not
 //! claim. Nothing here is async or does I/O.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 use busbar_plugin_sdk::typed::hook::{
     Candidate, Item, Items, Malformed, Opinion, Part, Signal, View,
@@ -74,22 +74,22 @@ impl Entry {
     }
 }
 
-/// Signal rankings keep their `(absent, key, index)` entries in order as they arrive. For `usage`, the same inline
-/// storage caches the first candidates' headroom presence and index in view order.
+/// Signal rankings keep inline entries in order and sort spilled entries before emitting them. For `usage`,
+/// the inline storage caches the first candidates' headroom presence and index in view order.
 struct Order {
     inline: [Entry; INLINE],
     len: usize,
     /// Empty until a pool outgrows `inline`; then every pair, in one allocation sized for the whole pool.
-    heap: VecDeque<Entry>,
+    heap: Vec<Entry>,
 }
 
 impl Order {
-    /// Puts `entry` in its place. `rest` is the view after this candidate: a pool that outgrows the stack
+    /// Inserts `entry` in order inline or appends it to the heap. `rest` is the view after this candidate: a pool that outgrows the stack
     /// counts its remaining candidates from it, once.
     fn place(&mut self, entry: Entry, rest: Items<'_>) {
-        let pair = entry.sort_key();
         if self.heap.is_empty() {
             if self.len < INLINE {
+                let pair = entry.sort_key();
                 let at = self.inline[..self.len].partition_point(|placed| placed.sort_key() < pair);
                 self.inline.copy_within(at..self.len, at + 1);
                 self.inline[at] = entry;
@@ -102,23 +102,17 @@ impl Order {
             self.heap.reserve_exact(INLINE + 1 + more);
             self.heap.extend(self.inline.iter().copied());
         }
-        if self.heap.back().is_some_and(|last| last.sort_key() <= pair) {
-            self.heap.push_back(entry);
-        } else if self
-            .heap
-            .front()
-            .is_some_and(|first| pair <= first.sort_key())
-        {
-            self.heap.push_front(entry);
-        } else {
-            let at = self.heap.partition_point(|placed| placed.sort_key() < pair);
-            self.heap.insert(at, entry);
-        }
+        self.heap.push(entry);
     }
 
     /// The candidate indices, best first.
-    fn indices(&self) -> impl Iterator<Item = u32> + '_ {
-        let inline_len = if self.heap.is_empty() { self.len } else { 0 };
+    fn indices(&mut self) -> impl Iterator<Item = u32> + '_ {
+        let inline_len = if self.heap.is_empty() {
+            self.len
+        } else {
+            self.heap.sort_unstable_by_key(|entry| entry.sort_key());
+            0
+        };
         self.inline[..inline_len]
             .iter()
             .chain(&self.heap)
@@ -181,7 +175,7 @@ pub(crate) fn answer(
             absent: false,
         }; INLINE],
         len: 0,
-        heap: VecDeque::new(),
+        heap: Vec::new(),
     };
     // The candidates read, and how many of them carry the strategy's signal.
     let (mut seen, mut ranked) = (0_usize, 0_usize);
