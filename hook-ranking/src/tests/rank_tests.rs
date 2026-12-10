@@ -282,6 +282,38 @@ fn ties_and_the_demoted_order_by_index_whatever_the_view_order() {
     }
 }
 
+#[test]
+fn interleaved_signal_rankings_keep_their_order_when_the_inline_buffer_spills() {
+    let pool: Vec<_> = (0..24)
+        .rev()
+        .map(|index| {
+            let latency = match index % 4 {
+                0 => None,
+                1 => Some(u64::MAX),
+                2 => Some(0),
+                _ => Some(5),
+            };
+            timed(index, latency)
+        })
+        .collect();
+    let expected = [
+        2, 6, 10, 14, 18, 22, 3, 7, 11, 15, 19, 23, 1, 5, 9, 13, 17, 21, 0, 4, 8, 12, 16, 20,
+    ];
+    for n in [INLINE, INLINE + 1, pool.len()] {
+        let mut framed = view(Some("fastest"), &pool[..n]);
+        let expected: Vec<_> = expected
+            .into_iter()
+            .filter(|&i| i >= (pool.len() - n) as u32)
+            .collect();
+        assert_eq!(answered(&framed, &plane_defaults()), Some(expected));
+
+        framed
+            .put_pod_tail(tag::CANDIDATE, &rec(24), &[1, 2, 3])
+            .unwrap();
+        assert_view_refused(framed.as_bytes());
+    }
+}
+
 /// `usage` has no order to compute (core sends the one (principal, pool) headroom on every candidate): the
 /// candidates carrying the signal, in VIEW order, then the ones without it, demoted but reachable
 /// (DES-HOOK-BUFFERS r2 §4.1). A present signal is present whatever its value. No signal anywhere is `Abstain`
