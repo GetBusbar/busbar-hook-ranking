@@ -609,6 +609,21 @@ fn a_missing_recipe_is_unknown() {
     );
 }
 
+/// codeaudit round 1: an override of zero units does not turn an unpriced or invalid price into a known zero cost;
+/// that candidate still sorts after a priced one the override zeroes too.
+#[test]
+fn a_zero_override_keeps_an_unknown_price_unknown() {
+    let zero = BTreeMap::from([("work".to_owned(), 0.0)]);
+    for price in [None, Some(f64::NAN), Some(f64::INFINITY), Some(-1.0)] {
+        let pool = [priced(0, price), priced(1, Some(5.0))];
+        assert_eq!(
+            answered(&view(Some("cheapest"), &pool), &zero),
+            Some(vec![1, 0]),
+            "price {price:?}"
+        );
+    }
+}
+
 /// A live per-class override replaces the plane's expected units for that class only, for `cheapest` only.
 #[test]
 fn expected_units_overrides_replace_the_plane_units_by_class() {

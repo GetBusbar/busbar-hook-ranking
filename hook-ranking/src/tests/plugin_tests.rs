@@ -180,6 +180,21 @@ fn an_unknown_key_with_control_characters_is_reported_on_one_line() {
     assert!(!text.contains(" at line "), "{text:?}");
 }
 
+/// codeaudit round 1: an `expected_units` class or a `policy` word carrying control characters is named escaped,
+/// so the refusal stays one line.
+#[test]
+fn a_class_or_word_with_control_characters_is_reported_on_one_line() {
+    for bag in [
+        &br#"{"expected_units":{"a\nb\u001b":-1}}"#[..],
+        br#"{"policy":"cheap\nest"}"#,
+    ] {
+        let fail = load(bag).expect_err("refused");
+        let text = fail.text();
+        assert!(!text.contains(char::is_control), "{text:?}");
+        assert!(text.contains(r"\n"), "{text:?}");
+    }
+}
+
 /// C-ERRORS: `docs/diagnostics.json` lists exactly the declared numbers, each under this plugin's stamp name.
 #[test]
 fn diagnostics_json_matches_the_declared_error_numbers() {
