@@ -656,6 +656,78 @@ fn a_zero_override_keeps_an_unknown_price_unknown() {
     }
 }
 
+/// `COST_UNPRICED` marks a term unknown regardless of any finite placeholder `price_per_unit`,
+/// both under plane defaults and under a zero-unit override.
+#[test]
+fn cost_unpriced_flag_marks_finite_placeholder_prices_unknown() {
+    let put_raw = |v: &mut Reply, index: u32, terms: &[(&str, f64, f64, u32)]| {
+        let mut tail = Reply::new();
+        tail.put_text(tag::C_MEMBER, "m").unwrap();
+        tail.put_text(tag::C_PROVIDER, "p").unwrap();
+        for &(class, price_per_unit, expected_units, flags) in terms {
+            let term = CostTermRec {
+                price_per_unit,
+                expected_units,
+                flags,
+                _r: 0,
+            };
+            tail.put_pod_tail(tag::C_COST_TERM, &term, class.as_bytes())
+                .unwrap();
+        }
+        v.put_pod_tail(tag::CANDIDATE, &rec(index), tail.as_bytes())
+            .unwrap();
+    };
+    let make_view = |raw_terms: &[(&str, f64, f64, u32)], peer: Option<&C>| {
+        let mut v = Reply::new();
+        v.put_fact_text(S_GROUP, "group").unwrap();
+        v.put_fact_text(S_ROUTING_POLICY, "cheapest").unwrap();
+        put_raw(&mut v, 0, raw_terms);
+        if let Some(peer) = peer {
+            put_candidate(&mut v, peer);
+        }
+        v
+    };
+
+    let zero_work = BTreeMap::from([("work".to_owned(), 0.0)]);
+    for placeholder in [0.0, 0.25] {
+        let alone = make_view(&[("work", placeholder, 1.0, COST_UNPRICED)], None);
+        assert_eq!(
+            answered(&alone, &plane_defaults()),
+            None,
+            "placeholder {placeholder} under plane defaults"
+        );
+        assert_eq!(
+            answered(&alone, &zero_work),
+            None,
+            "placeholder {placeholder} with zero override"
+        );
+
+        let with_peer = make_view(
+            &[("work", placeholder, 1.0, COST_UNPRICED)],
+            Some(&priced(1, Some(5.0))),
+        );
+        assert_eq!(
+            answered(&with_peer, &plane_defaults()),
+            Some(vec![1, 0]),
+            "placeholder {placeholder}"
+        );
+        assert_eq!(
+            answered(&with_peer, &zero_work),
+            Some(vec![1, 0]),
+            "placeholder {placeholder} with zero override"
+        );
+    }
+
+    // One unpriced term with a finite placeholder invalidates a multi-term recipe even when its class is zeroed.
+    let zero_output = BTreeMap::from([("output".to_owned(), 0.0)]);
+    let multi = make_view(
+        &[("input", 1.0, 1.0, 0), ("output", 0.5, 1.0, COST_UNPRICED)],
+        Some(&priced(1, Some(10.0))),
+    );
+    assert_eq!(answered(&multi, &plane_defaults()), Some(vec![1, 0]));
+    assert_eq!(answered(&multi, &zero_output), Some(vec![1, 0]));
+}
+
 /// A live per-class override replaces the plane's expected units for that class only, for `cheapest` only.
 #[test]
 fn expected_units_overrides_replace_the_plane_units_by_class() {
