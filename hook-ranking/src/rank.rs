@@ -17,7 +17,9 @@
 //! `Abstain` (no opinion, the default SWRR), as it is for a view with no word or a word this plugin does not
 //! claim. Nothing here is async or does I/O.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::iter;
 
 use busbar_plugin_sdk::typed::hook::{
     Candidate, Item, Items, Malformed, Opinion, Part, Signal, View,
@@ -75,16 +77,16 @@ impl Entry {
 }
 
 /// Signal rankings keep inline entries in order, defer absent overflow until a usable signal appears, and
-/// sort spilled entries before emitting them. For `usage`, the inline storage caches the first candidates'
-/// headroom presence and index in view order.
+/// keep spilled entries in a min-heap that yields them best first (no sort on the request path). For `usage`,
+/// the inline storage caches the first candidates' headroom presence and index in view order.
 struct Order {
     inline: [Entry; INLINE],
     len: usize,
     /// Absent candidates seen past `inline` before the first usable signal; replayed only when spilling.
     deferred: usize,
-    /// Empty until a pool with a usable signal outgrows `inline`; then every pair, in one allocation sized for
-    /// the whole pool.
-    heap: Vec<Entry>,
+    /// Empty until a pool with a usable signal outgrows `inline`; then every entry's sort key, in one
+    /// allocation sized for the whole pool.
+    heap: BinaryHeap<Reverse<(bool, u64, u32)>>,
 }
 
 impl Order {
@@ -109,16 +111,13 @@ impl Order {
                 .filter(|item| matches!(item, Ok(Item::Candidate(_))))
                 .count();
             self.heap.reserve_exact(INLINE + self.deferred + 1 + more);
-            self.heap.extend(self.inline.iter().copied());
+            self.heap
+                .extend(self.inline.iter().map(|placed| Reverse(placed.sort_key())));
             if self.deferred > 0 {
                 self.heap.extend(
                     tail.map_while(Result::ok)
                         .filter_map(|item| match item {
-                            Item::Candidate(c) => Some(Entry {
-                                key: ABSENT,
-                                index: c.index(),
-                                absent: true,
-                            }),
+                            Item::Candidate(c) => Some(Reverse((true, ABSENT, c.index()))),
                             _ => None,
                         })
                         .take(self.deferred),
@@ -126,21 +125,19 @@ impl Order {
                 self.deferred = 0;
             }
         }
-        self.heap.push(entry);
+        self.heap.push(Reverse(entry.sort_key()));
     }
 
     /// The candidate indices, best first.
     fn indices(&mut self) -> impl Iterator<Item = u32> + '_ {
-        let inline_len = if self.heap.is_empty() {
-            self.len
-        } else {
-            self.heap.sort_unstable_by_key(|entry| entry.sort_key());
-            0
-        };
+        let inline_len = if self.heap.is_empty() { self.len } else { 0 };
+        let heap = &mut self.heap;
         self.inline[..inline_len]
             .iter()
-            .chain(&self.heap)
             .map(|entry| entry.index)
+            .chain(iter::from_fn(move || {
+                heap.pop().map(|Reverse((_, _, index))| index)
+            }))
     }
 }
 
@@ -200,7 +197,7 @@ pub(crate) fn answer(
         }; INLINE],
         len: 0,
         deferred: 0,
-        heap: Vec::new(),
+        heap: BinaryHeap::new(),
     };
     // The candidates read, and how many of them carry the strategy's signal.
     let (mut seen, mut ranked) = (0_usize, 0_usize);
