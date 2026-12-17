@@ -449,6 +449,28 @@ fn a_word_after_a_candidate_is_not_read() {
         put_candidate(&mut foreign_last, cand);
     }
     assert_eq!(answered(&foreign_last, &plane_defaults()), None);
+
+    // Only `S_ROUTING_POLICY` states the strategy: another text fact before the candidates, even one whose
+    // value is a claimed word, neither replaces the policy word nor stands in for a missing one.
+    let mut other_after = Reply::new();
+    other_after
+        .put_fact_text(S_ROUTING_POLICY, "fastest")
+        .unwrap();
+    other_after.put_fact_text(S_GROUP, "least_busy").unwrap();
+    for cand in &pool {
+        put_candidate(&mut other_after, cand);
+    }
+    assert_eq!(
+        answered(&other_after, &plane_defaults()),
+        Some(vec![1, 2, 0])
+    );
+
+    let mut other_only = Reply::new();
+    other_only.put_fact_text(S_GROUP, "fastest").unwrap();
+    for cand in &pool {
+        put_candidate(&mut other_only, cand);
+    }
+    assert_eq!(answered(&other_only, &plane_defaults()), None);
 }
 
 /// The order a ranking must give: present keys ascending, then the absent, ties by index.
@@ -856,7 +878,7 @@ fn deferred_spill_avoids_allocating_without_signal_and_replays_on_first_signal()
         }; INLINE],
         len: 0,
         deferred: 0,
-        heap: Vec::new(),
+        heap: BinaryHeap::new(),
     };
     for index in 0..(INLINE as u32 + 12) {
         order.place(
@@ -902,7 +924,7 @@ fn deferred_spill_avoids_allocating_without_signal_and_replays_on_first_signal()
         .map(|cand| cand.index)
         .chain([101])
         .collect();
-    absent_indices.sort_unstable();
+    absent_indices.sort();
     expected.extend(absent_indices);
     assert_eq!(answered(&v, &plane_defaults()), Some(expected));
 
