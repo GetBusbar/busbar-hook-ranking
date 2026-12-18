@@ -39,6 +39,13 @@ enum Tok {
     Open,
     Close,
     Comma,
+    Star,
+    Bang,
+    Semi,
+}
+
+fn is_pair_parent(seg: &str) -> bool {
+    PAIRS.iter().any(|(first, _)| *first == seg)
 }
 
 /// Each banned SDK path in `src`, with its 1-based line (`busbar_plugin_sdk::records`, `..::secret::tag`).
@@ -46,9 +53,17 @@ fn scan(src: &str) -> Vec<(usize, String)> {
     let toks = tokens(src);
     let mut found = Vec::new();
     for i in 0..toks.len() {
-        if toks[i].1 == Tok::Word(ROOT.into()) && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
-        {
-            walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+        if toks[i].1 == Tok::Word(ROOT.into()) {
+            if toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path) {
+                walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+            } else if i > 0
+                && matches!(&toks[i - 1].1, Tok::Word(w) if w == "use" || w == "crate")
+                && toks
+                    .get(i + 1)
+                    .is_some_and(|t| matches!(&t.1, Tok::Word(w) if w == "as"))
+            {
+                found.push((toks[i].0, format!("{ROOT} as ...")));
+            }
         }
     }
     found
@@ -62,12 +77,25 @@ fn walk_tree(
     found: &mut Vec<(usize, String)>,
 ) -> usize {
     match toks.get(at) {
+        Some((line, Tok::Star)) => {
+            if prefix.len() == 2 && is_pair_parent(&prefix[1]) {
+                found.push((*line, format!("{}::*", prefix.join("::"))));
+            }
+            at + 1
+        }
         Some((line, Tok::Word(seg))) => {
             prefix.push(seg.clone());
-            if banned(&prefix[1..]) {
+            let next = toks.get(at + 1).map(|(_, tok)| tok);
+            let bare_parent = prefix.len() == 2
+                && is_pair_parent(seg)
+                && !matches!(next, Some(Tok::Path | Tok::Bang));
+            if banned(&prefix[1..])
+                || bare_parent
+                || (prefix.len() == 3 && seg == "self" && is_pair_parent(&prefix[1]))
+            {
                 found.push((*line, prefix.join("::")));
             }
-            let end = if toks.get(at + 1).is_some_and(|t| t.1 == Tok::Path) {
+            let end = if next == Some(&Tok::Path) {
                 walk_tree(toks, at + 2, prefix, found)
             } else {
                 at + 1
@@ -101,7 +129,7 @@ fn banned(path: &[String]) -> bool {
     }
 }
 
-/// Words, `::`, braces and commas with their line; comments and string, char and raw-string literals left out.
+/// Words and path, import and macro punctuation with their line, excluding comments and literals.
 fn tokens(src: &str) -> Vec<(usize, Tok)> {
     let mut out = Vec::new();
     let (mut line, mut chars) = (1, src.chars().peekable());
@@ -123,6 +151,9 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
             ('{', _, _) => out.push((line, Tok::Open)),
             ('}', _, _) => out.push((line, Tok::Close)),
             (',', _, _) => out.push((line, Tok::Comma)),
+            ('*', _, _) => out.push((line, Tok::Star)),
+            ('!', _, _) => out.push((line, Tok::Bang)),
+            (';', _, _) => out.push((line, Tok::Semi)),
             (c, _, _) if c.is_alphabetic() || c == '_' => {
                 let mut word = String::from(c);
                 while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
@@ -208,5 +239,45 @@ fn the_source_names_no_sdk_wire_path() {
         found.is_empty(),
         "the typed interface hides the wire:\n{}",
         found.join("\n")
+    );
+}
+
+#[test]
+fn scan_catches_direct_grouped_parent_and_aliased_sdk_imports() {
+    for sample in [
+        "use busbar_plugin_sdk::records::Reply;",
+        "use busbar_plugin_sdk::{host::HostFns, typed::Fail};",
+        "use busbar_plugin_sdk::hook;",
+        "use busbar_plugin_sdk::hook as kind;",
+        "use busbar_plugin_sdk::hook::*;",
+        "use busbar_plugin_sdk::hook::{self, tag};",
+        "use busbar_plugin_sdk as sdk;",
+        "use busbar_plugin_sdk::export;",
+        "use busbar_plugin_sdk::export; !ready",
+        "use busbar_plugin_sdk::export::tag;",
+    ] {
+        assert!(
+            !scan(sample).is_empty(),
+            "expected scan to flag banned import: {sample}"
+        );
+    }
+    for allowed in [
+        "use busbar_plugin_sdk::typed::hook::Hook;",
+        "use busbar_plugin_sdk::host::HostExt;",
+        "use busbar_plugin_sdk::json;",
+    ] {
+        assert!(
+            scan(allowed).is_empty(),
+            "expected scan to allow typed import: {allowed}"
+        );
+    }
+}
+
+#[test]
+fn scan_allows_the_export_macro_but_checks_its_arguments() {
+    assert!(scan("busbar_plugin_sdk::export!(busbar_hook_ranking::PLUGIN);").is_empty());
+    assert_eq!(
+        scan("busbar_plugin_sdk::export!(busbar_plugin_sdk::export::tag);"),
+        vec![(1, "busbar_plugin_sdk::export::tag".to_owned())]
     );
 }

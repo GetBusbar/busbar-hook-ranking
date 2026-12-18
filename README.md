@@ -112,10 +112,11 @@ The following are refused with `R_CONFIG`, error `BUSBAR-busbar-hook-ranking-715
 On a reload or admin install, the previous instance keeps serving if the new settings are refused.
 
 **Legacy `policy` key.** Older settings documents carried the strategy as `policy`. `open` accepts it but
-drops it, and returns the canonical document without it in its `OPEN` answer. Busbar 1.6.0's hook loader
-discards that returned document, so nothing is written back and the stored settings keep the key until you
-remove it. The value must still be a string and one of the four words. Otherwise the document is refused, so
-`"policy": "weighted"` is refused. See the
+drops it, and returns the canonical document without it in its `OPEN` answer. At boot, Busbar 1.6.0's
+hook loader writes the canonical settings (without `policy`) back to `config.yaml` (a failed normalization
+write keeps the authored file with a warning); a runtime apply or reload serves the canonical settings
+without rewriting the file. The value must still be a string and one of the four words. Otherwise the
+document is refused, so `"policy": "weighted"` is refused. See the
 [1.6 migration guide](https://getbusbar.com/docs/migration-1-6/).
 
 Settings are immutable for an opened instance. A configuration push is core's reconfigure: core merges it
