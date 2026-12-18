@@ -36,31 +36,44 @@ impl HostCrypto for NoCrypto {
 
 static HOST: Host = host::<NoCrypto>();
 
-/// The answer block every crossing writes into (16 MiB, the reply cap).
+/// The initial answer block per crossing (grows on demand up to [`MAX_OUT`], the reply cap).
+const INITIAL_OUT: usize = 64 << 10;
 const MAX_OUT: usize = 16 << 20;
+
+thread_local! {
+    static OUT_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// One crossing, recorded as a line. Returns its answer bytes.
 fn cross(log: &mut String, label: &str, f: impl FnOnce(&mut OutLease) -> Status) -> Vec<u8> {
-    let mut lease = OutLease::new(vec![0; MAX_OUT], MAX_OUT).expect("an out lease");
+    let mut buf = OUT_BUF.with_borrow_mut(core::mem::take);
+    if buf.is_empty() {
+        buf.resize(INITIAL_OUT, 0);
+    }
+    let mut lease = OutLease::new(buf, MAX_OUT).expect("an out lease");
     let status = f(&mut lease);
-    let bytes = lease.with_answer(<[u8]>::to_vec);
+    let (mut returned, len) = lease.into_buf();
+    let bytes = {
+        let answer = returned.get_mut(..len).unwrap_or(&mut []);
+        if label == "open" || label.starts_with("open.") {
+            zero_instance_records(answer);
+        }
+        answer.to_vec()
+    };
     let _ = write!(log, "{label} {} ", status.0);
-    for b in &recorded(label, &bytes) {
+    for b in &bytes {
         let _ = write!(log, "{b:02x}");
     }
     log.push('\n');
+    OUT_BUF.with_borrow_mut(|slot| *slot = returned);
     bytes
 }
 
-/// The answer as recorded. An `open` answer's INSTANCE record body is the boxed instance's heap address (a per-run
-/// handle), so it is written as a fixed zero placeholder; the records are parsed and every other byte is kept.
-fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
-    let mut bytes = answer.to_vec();
-    if label != "open" && !label.starts_with("open.") {
-        return bytes;
-    }
+/// An `open` answer's INSTANCE record body is the boxed instance's heap address (a per-run handle),
+/// so overwrite it with a fixed zero placeholder in place before recording.
+fn zero_instance_records(bytes: &mut [u8]) {
     let mut at = 0;
-    while let Some((rec_tag, len)) = record_head(&bytes, at) {
+    while let Some((rec_tag, len)) = record_head(bytes, at) {
         let body = at + 8;
         if rec_tag == busbar_plugin_sdk::records::tag::INSTANCE && len == 8 {
             if let Some(inst) = bytes.get_mut(body..body + 8) {
@@ -69,7 +82,6 @@ fn recorded(label: &str, answer: &[u8]) -> Vec<u8> {
         }
         at = body + len.next_multiple_of(8);
     }
-    bytes
 }
 
 /// The record head at `at` (tag u16, reserved u16, body length u32; native-endian): its tag and body length.

@@ -170,8 +170,8 @@ fn views() -> Vec<(u32, Vec<u8>)> {
         wire::POINT_ROUTE,
         view(Some("fastest"), |v| {
             v.put_fact_text(wire::S_ROUTING_POLICY, "cheapest").unwrap();
-            candidate(v, 0, Some(9), None, 1, &[(W, Some(1.0), 1.0)]);
-            candidate(v, 1, Some(3), None, 1, &[(W, Some(0.5), 1.0)]);
+            candidate(v, 0, Some(3), None, 1, &[(W, Some(1.0), 1.0)]);
+            candidate(v, 1, Some(9), None, 1, &[(W, Some(0.5), 1.0)]);
             v.put_fact_text(wire::S_ROUTING_POLICY, "least_busy")
                 .unwrap();
         }),
