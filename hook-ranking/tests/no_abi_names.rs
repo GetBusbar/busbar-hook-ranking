@@ -40,6 +40,8 @@ enum Tok {
     Close,
     Comma,
     Star,
+    Bang,
+    Semi,
 }
 
 fn is_pair_parent(seg: &str) -> bool {
@@ -83,14 +85,17 @@ fn walk_tree(
         }
         Some((line, Tok::Word(seg))) => {
             prefix.push(seg.clone());
-            let has_path = toks.get(at + 1).is_some_and(|t| t.1 == Tok::Path);
+            let next = toks.get(at + 1).map(|(_, tok)| tok);
+            let bare_parent = prefix.len() == 2
+                && is_pair_parent(seg)
+                && !matches!(next, Some(Tok::Path | Tok::Bang));
             if banned(&prefix[1..])
-                || (prefix.len() == 2 && is_pair_parent(seg) && !has_path)
+                || bare_parent
                 || (prefix.len() == 3 && seg == "self" && is_pair_parent(&prefix[1]))
             {
                 found.push((*line, prefix.join("::")));
             }
-            let end = if has_path {
+            let end = if next == Some(&Tok::Path) {
                 walk_tree(toks, at + 2, prefix, found)
             } else {
                 at + 1
@@ -124,7 +129,7 @@ fn banned(path: &[String]) -> bool {
     }
 }
 
-/// Words, `::`, braces and commas with their line; comments and string, char and raw-string literals left out.
+/// Words and path, import and macro punctuation with their line, excluding comments and literals.
 fn tokens(src: &str) -> Vec<(usize, Tok)> {
     let mut out = Vec::new();
     let (mut line, mut chars) = (1, src.chars().peekable());
@@ -147,6 +152,8 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
             ('}', _, _) => out.push((line, Tok::Close)),
             (',', _, _) => out.push((line, Tok::Comma)),
             ('*', _, _) => out.push((line, Tok::Star)),
+            ('!', _, _) => out.push((line, Tok::Bang)),
+            (';', _, _) => out.push((line, Tok::Semi)),
             (c, _, _) if c.is_alphabetic() || c == '_' => {
                 let mut word = String::from(c);
                 while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
@@ -245,6 +252,9 @@ fn scan_catches_direct_grouped_parent_and_aliased_sdk_imports() {
         "use busbar_plugin_sdk::hook::*;",
         "use busbar_plugin_sdk::hook::{self, tag};",
         "use busbar_plugin_sdk as sdk;",
+        "use busbar_plugin_sdk::export;",
+        "use busbar_plugin_sdk::export; !ready",
+        "use busbar_plugin_sdk::export::tag;",
     ] {
         assert!(
             !scan(sample).is_empty(),
@@ -261,4 +271,13 @@ fn scan_catches_direct_grouped_parent_and_aliased_sdk_imports() {
             "expected scan to allow typed import: {allowed}"
         );
     }
+}
+
+#[test]
+fn scan_allows_the_export_macro_but_checks_its_arguments() {
+    assert!(scan("busbar_plugin_sdk::export!(busbar_hook_ranking::PLUGIN);").is_empty());
+    assert_eq!(
+        scan("busbar_plugin_sdk::export!(busbar_plugin_sdk::export::tag);"),
+        vec![(1, "busbar_plugin_sdk::export::tag".to_owned())]
+    );
 }
