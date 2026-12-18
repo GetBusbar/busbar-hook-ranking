@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use busbar_plugin_sdk::json;
+use busbar_plugin_sdk::json::{self, JsonContainerTrait, JsonValueTrait};
 use busbar_plugin_sdk::typed::{refused, Fail};
 use serde::{Deserialize, Serialize};
 
@@ -28,9 +28,9 @@ use crate::{Ranking, ERROR_SETTINGS_REFUSED};
 #[serde(deny_unknown_fields)]
 struct Bag {
     #[serde(default, deserialize_with = "present")]
-    policy: Option<String>,
+    policy: Option<json::Value>,
     #[serde(default, deserialize_with = "present")]
-    expected_units: Option<BTreeMap<String, f64>>,
+    expected_units: Option<json::Value>,
 }
 
 /// The legacy write-back drops `policy` and preserves the original tokens of the validated numbers.
@@ -76,22 +76,40 @@ fn read(bytes: &[u8]) -> Result<Ranking, String> {
     };
     let bag: Bag =
         json::parse(bytes).map_err(|e| format!("the settings are not valid: {}", e.message()))?;
-    if let Some(word) = bag.policy.as_deref().filter(|word| !WORDS.contains(word)) {
+    let policy_word = match &bag.policy {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| "settings.policy must be a string".to_owned())?,
+        ),
+    };
+    if let Some(word) = policy_word.filter(|word| !WORDS.contains(word)) {
         return Err(format!(
             "no strategy '{}' (one of {WORDS:?})",
             word.escape_debug()
         ));
     }
     // A present override replaces the profile as a whole; an empty object restores the view's own expected units.
-    for (class, units) in bag.expected_units.iter().flatten() {
-        if class.is_empty() {
-            return Err("settings.expected_units class names must not be empty".to_owned());
-        }
-        if !(units.is_finite() && *units >= 0.0) {
-            return Err(format!(
-                "settings.expected_units['{}'] must be a finite non-negative number",
-                class.escape_debug()
-            ));
+    let mut expected_units = BTreeMap::new();
+    if let Some(raw_units) = &bag.expected_units {
+        let obj = raw_units
+            .as_object()
+            .ok_or_else(|| "settings.expected_units must be an object".to_owned())?;
+        for (class, raw_val) in obj.iter() {
+            if class.is_empty() {
+                return Err("settings.expected_units class names must not be empty".to_owned());
+            }
+            let units = raw_val
+                .as_f64()
+                .filter(|u| u.is_finite() && *u >= 0.0)
+                .ok_or_else(|| {
+                    format!(
+                        "settings.expected_units['{}'] must be a finite non-negative number",
+                        class.escape_debug()
+                    )
+                })?;
+            expected_units.insert(class.to_owned(), units);
         }
     }
     let canonical = if bag.policy.is_some() {
@@ -111,7 +129,7 @@ fn read(bytes: &[u8]) -> Result<Ranking, String> {
         None
     };
     Ok(Ranking {
-        expected_units: bag.expected_units.unwrap_or_default(),
+        expected_units,
         canonical,
     })
 }

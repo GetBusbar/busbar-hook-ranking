@@ -153,28 +153,52 @@ fn cost(
     candidate: &Candidate<'_>,
     units: Option<&BTreeMap<String, f64>>,
 ) -> Result<Option<f64>, Malformed> {
-    // A known total is finite and never `-0.0` (`0.0 + -0.0` is `0.0`), so its bits order as it does; it is
-    // `NaN` from the first unknown term on.
-    let mut total = 0.0;
+    // A known total is finite and never `-0.0` (`+0.0` when zero), order-invariant via Neumaier summation,
+    // and invalid from the first unknown or overflowing term on.
+    let mut sum = 0.0_f64;
+    let mut comp = 0.0_f64;
     let mut priced = false;
+    let mut valid = true;
     for part in candidate.parts() {
         let Part::Cost(term) = part? else { continue };
         let Some(units) = units else { continue };
         priced = true;
+        if !valid {
+            continue;
+        }
         let expected = units
             .get(term.class)
             .copied()
             .unwrap_or(term.expected_units);
-        total = match term.price_per_unit {
-            Some(price)
-                if price.is_finite() && price >= 0.0 && expected.is_finite() && expected >= 0.0 =>
-            {
-                total + price * expected
-            }
-            _ => f64::NAN,
+        let Some(price) = term.price_per_unit.filter(|p| p.is_finite() && *p >= 0.0) else {
+            valid = false;
+            continue;
         };
+        if !(expected.is_finite() && expected >= 0.0) {
+            valid = false;
+            continue;
+        }
+        let prod = price * expected;
+        let next = sum + prod;
+        if !prod.is_finite() || !next.is_finite() {
+            valid = false;
+            continue;
+        }
+        comp += if sum.abs() >= prod.abs() {
+            (sum - next) + prod
+        } else {
+            (prod - next) + sum
+        };
+        sum = next;
     }
-    Ok((priced && total.is_finite()).then_some(total))
+    if !(priced && valid) {
+        return Ok(None);
+    }
+    let total = sum + comp;
+    if !total.is_finite() {
+        return Ok(None);
+    }
+    Ok(Some(if total == 0.0 { 0.0 } else { total }))
 }
 
 /// One POINT_ROUTE decision over `view`: an `Abstain`, or a preference of the candidates' own indices, best

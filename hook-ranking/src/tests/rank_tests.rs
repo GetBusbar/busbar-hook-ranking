@@ -935,3 +935,70 @@ fn deferred_spill_avoids_allocating_without_signal_and_replays_on_first_signal()
     expected_last.extend(0..n);
     assert_eq!(rank("cheapest", &last_only), Some(expected_last));
 }
+
+#[test]
+fn cost_summation_is_order_invariant_across_cost_terms() {
+    let units = plane_defaults();
+    let terms = [
+        ("a", Some(0.1), 1.0),
+        ("b", Some(0.2), 1.0),
+        ("c", Some(0.3), 1.0),
+    ];
+    let perms = [
+        [terms[0], terms[1], terms[2]],
+        [terms[0], terms[2], terms[1]],
+        [terms[1], terms[0], terms[2]],
+        [terms[1], terms[2], terms[0]],
+        [terms[2], terms[0], terms[1]],
+        [terms[2], terms[1], terms[0]],
+    ];
+    for order in perms {
+        let candidates = [
+            C {
+                terms: order.to_vec(),
+                ..c(0)
+            },
+            C {
+                terms: vec![("ref", Some(0.6), 1.0)],
+                ..c(1)
+            },
+        ];
+        let v = view(Some("cheapest"), &candidates);
+        assert_eq!(answered(&v, &units), Some(vec![0, 1]));
+    }
+}
+
+#[test]
+fn cost_short_circuits_after_unknown_term_but_still_refuses_trailing_malformed_record() {
+    let mut units = plane_defaults();
+    units.insert("tail".to_owned(), 2.0);
+    let candidates = [
+        C {
+            terms: vec![("missing", None, 1.0), ("tail", Some(1.0), 1.0)],
+            ..c(0)
+        },
+        C {
+            terms: vec![("tail", Some(1.0), 1.0)],
+            ..c(1)
+        },
+    ];
+    let v = view(Some("cheapest"), &candidates);
+    assert_eq!(answered(&v, &units), Some(vec![1, 0]));
+
+    // A malformed trailing record inside the candidate after the unknown term is still refused.
+    let mut tail = Reply::new();
+    let term = CostTermRec {
+        price_per_unit: f64::NAN,
+        expected_units: 1.0,
+        flags: COST_UNPRICED,
+        _r: 0,
+    };
+    tail.put_pod_tail(tag::C_COST_TERM, &term, b"missing")
+        .unwrap();
+    tail.put_pod_tail(tag::C_COST_TERM, &term, &[0xff, 0xfe])
+        .unwrap();
+    let mut bad = view(Some("cheapest"), &[]);
+    bad.put_pod_tail(tag::CANDIDATE, &rec(0), tail.as_bytes())
+        .unwrap();
+    assert_view_refused(bad.as_bytes());
+}

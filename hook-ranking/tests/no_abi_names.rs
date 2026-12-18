@@ -160,13 +160,17 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
                     word.push(c);
                 }
                 if matches!(word.as_str(), "r" | "br") && matches!(chars.peek(), Some('#' | '"')) {
+                    let mut look = chars.clone();
                     let mut hashes = 0;
-                    while chars.next_if_eq(&'#').is_some() {
+                    while look.peek() == Some(&'#') {
+                        look.next();
                         hashes += 1;
                     }
-                    chars.next();
-                    skip_string(&mut chars, &mut line, hashes);
-                    continue;
+                    if look.next() == Some('"') {
+                        chars = look;
+                        skip_string(&mut chars, &mut line, hashes);
+                        continue;
+                    }
                 }
                 out.push((line, Tok::Word(word)));
             }
@@ -279,5 +283,13 @@ fn scan_allows_the_export_macro_but_checks_its_arguments() {
     assert_eq!(
         scan("busbar_plugin_sdk::export!(busbar_plugin_sdk::export::tag);"),
         vec![(1, "busbar_plugin_sdk::export::tag".to_owned())]
+    );
+}
+
+#[test]
+fn scan_does_not_treat_raw_identifiers_as_raw_strings() {
+    assert_eq!(
+        scan("let r#type = 0;\nuse busbar_plugin_sdk::records::Reply;\nlet s = r#\"busbar_plugin_sdk::records::Reply\"#;"),
+        vec![(2, "busbar_plugin_sdk::records".to_owned())]
     );
 }
