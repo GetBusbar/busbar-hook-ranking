@@ -935,3 +935,35 @@ fn deferred_spill_avoids_allocating_without_signal_and_replays_on_first_signal()
     expected_last.extend(0..n);
     assert_eq!(rank("cheapest", &last_only), Some(expected_last));
 }
+
+#[test]
+fn cost_summation_is_order_invariant_across_cost_terms() {
+    let units = plane_defaults();
+    let terms = [
+        ("a", Some(0.1), 1.0),
+        ("b", Some(0.2), 1.0),
+        ("c", Some(0.3), 1.0),
+    ];
+    let perms = [
+        [terms[0], terms[1], terms[2]],
+        [terms[0], terms[2], terms[1]],
+        [terms[1], terms[0], terms[2]],
+        [terms[1], terms[2], terms[0]],
+        [terms[2], terms[0], terms[1]],
+        [terms[2], terms[1], terms[0]],
+    ];
+    for order in perms {
+        let candidates = [
+            C {
+                terms: order.to_vec(),
+                ..c(0)
+            },
+            C {
+                terms: vec![("ref", Some(0.6), 1.0)],
+                ..c(1)
+            },
+        ];
+        let v = view(Some("cheapest"), &candidates);
+        assert_eq!(answered(&v, &units), Some(vec![0, 1]));
+    }
+}
