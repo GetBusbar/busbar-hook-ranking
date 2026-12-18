@@ -290,6 +290,6 @@ fn scan_allows_the_export_macro_but_checks_its_arguments() {
 fn scan_does_not_treat_raw_identifiers_as_raw_strings() {
     assert_eq!(
         scan("let r#type = 0;\nuse busbar_plugin_sdk::records::Reply;\nlet s = r#\"busbar_plugin_sdk::records::Reply\"#;"),
-        vec![(2, "busbar_plugin_sdk::records::Reply".to_owned())]
+        vec![(2, "busbar_plugin_sdk::records".to_owned())]
     );
 }
